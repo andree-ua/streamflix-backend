@@ -1,0 +1,25 @@
+# Build output (el JAR se genera dentro de la imagen)
+target/
+**/target/
+
+# Git / IDE
+.git/
+.gitignore
+.idea/
+.vscode/
+*.iml
+*.iws
+*.ipr
+
+# Docs y Entorno
+README.md
+DEPLOY.md
+.env
+.env.*
+*.log
+logs/
+
+# Docker (no se necesitan dentro del contexto de build)
+Dockerfile
+.dockerignore
+docker-compose*.yml

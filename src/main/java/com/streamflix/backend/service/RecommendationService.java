@@ -1,0 +1,500 @@
+package com.streamflix.backend.service;
+
+import com.streamflix.backend.dto.MovieDto;
+import com.streamflix.backend.dto.RecommendationDto;
+import com.streamflix.backend.model.*;
+import com.streamflix.backend.repository.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import jakarta.annotation.PostConstruct;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+public class RecommendationService {
+
+    private static final Logger log = LoggerFactory.getLogger(RecommendationService.class);
+
+    @Autowired
+    private MovieRepository movieRepository;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private RatingRepository ratingRepository;
+
+    @Autowired
+    private RecommendationLogRepository recommendationLogRepository;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    private DecisionTreeNode rootDecisionTree;
+
+    @PostConstruct
+    public void initDecisionTree() {
+        buildDecisionTree();
+    }
+
+    /**
+     * Construcción recursiva del Árbol de Decisión basado en las reglas del curso:
+     * Nivel 1: ¿Usuario tiene menos de 5 calificaciones? -> Si es TRUE: Top Tendencias (Leaf).
+     * Nivel 2: Si tiene >= 5 calificaciones -> ¿Usuario es menor de 18 años?
+     *          -> Si es menor de 18: Filtrar género favorito excluyendo Horror/Thriller/Adultos (Leaf).
+     *          -> Si es >= 18: Recomendar por Género Favorito + Filtrado Colaborativo (Leaf).
+     */
+    private void buildDecisionTree() {
+        // Nodos Hoja (Estrategias)
+        DecisionTreeNode leafTopTrending = new DecisionTreeNode("TopTendencias",
+                (user, watched, ratings, topGenres, service, limit) ->
+                        service.getTopTrendingRecommendations(user, watched, limit,
+                                "Árbol de Decisión: Usuario con menos de 5 calificaciones -> Top Tendencias mejor valoradas.")
+        );
+
+        DecisionTreeNode leafUnder18Family = new DecisionTreeNode("RecomendacionMenores18",
+                (user, watched, ratings, topGenres, service, limit) ->
+                        service.getContentBasedForMinor(user, watched, topGenres, limit,
+                                "Árbol de Decisión: Usuario menor de 18 años -> Recomendación por género favorito excluyendo contenido para adultos o terror.")
+        );
+
+        DecisionTreeNode leafAdultHybrid = new DecisionTreeNode("RecomendacionAdultoHibrida",
+                (user, watched, ratings, topGenres, service, limit) -> {
+                    // Intenta primero colaborativo, si no hay suficiente, complementa con contenido
+                    List<RecommendationDto> colab = service.getCollaborativeRecommendations(user.getId(), limit);
+                    if (colab.size() >= limit) {
+                        return colab;
+                    }
+                    List<RecommendationDto> content = service.getContentBasedRecommendations(user.getId(), limit - colab.size());
+                    List<RecommendationDto> combined = new ArrayList<>(colab);
+                    Set<Long> existingIds = colab.stream().map(r -> r.getMovie().getId()).collect(Collectors.toSet());
+                    for (RecommendationDto cd : content) {
+                        if (!existingIds.contains(cd.getMovie().getId())) {
+                            combined.add(cd);
+                        }
+                    }
+                    return combined;
+                }
+        );
+
+        // Nodos de Decisión
+        DecisionTreeNode nodeAgeCheck = new DecisionTreeNode("CheckEdadMenor18",
+                (user, watched, ratings, topGenres) -> user.getAge() != null && user.getAge() < 18
+        );
+        nodeAgeCheck.setLeft(leafUnder18Family);
+        nodeAgeCheck.setRight(leafAdultHybrid);
+
+        DecisionTreeNode nodeRatingCountCheck = new DecisionTreeNode("CheckCalificacionesMenorA5",
+                (user, watched, ratings, topGenres) -> ratings.size() < 5
+        );
+        nodeRatingCountCheck.setLeft(leafTopTrending);
+        nodeRatingCountCheck.setRight(nodeAgeCheck);
+
+        this.rootDecisionTree = nodeRatingCountCheck;
+    }
+
+    /**
+     * Endpoint central para obtener recomendaciones según el algoritmo especificado.
+     */
+    @Transactional
+    public List<RecommendationDto> getRecommendations(Long userId, String algorithm, int limit) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new RuntimeException("Usuario no encontrado con ID: " + userId));
+
+        List<RecommendationDto> recommendations;
+        String algo = algorithm != null ? algorithm.toUpperCase() : "DECISION_TREE";
+
+        switch (algo) {
+            case "COLLABORATIVE":
+                recommendations = getCollaborativeRecommendations(userId, limit);
+                break;
+            case "CONTENT":
+                recommendations = getContentBasedRecommendations(userId, limit);
+                break;
+            case "DECISION_TREE":
+            default:
+                recommendations = evaluateDecisionTree(user, limit);
+                algo = "DECISION_TREE";
+                break;
+        }
+
+        // Garantiza que el motor nunca devuelva una selección vacía mientras exista catálogo
+        recommendations = ensureMinimum(user, recommendations, limit, algo);
+
+        // Guardar logs en la tabla recommendations_log
+        saveRecommendationLogs(user, recommendations, algo);
+
+        return recommendations;
+    }
+
+    /**
+     * Completa la selección con las películas mejor valoradas que el usuario aún no ha visto.
+     * Evita que perfiles con mucho historial (o pools pequeños) reciban respuestas vacías.
+     */
+    private List<RecommendationDto> ensureMinimum(User user, List<RecommendationDto> current, int limit, String algorithm) {
+        LinkedHashMap<Long, RecommendationDto> unique = new LinkedHashMap<>();
+
+        if (current != null) {
+            for (RecommendationDto dto : current) {
+                if (dto == null || dto.getMovie() == null || dto.getMovie().getId() == null) {
+                    continue;
+                }
+                dto.setAlgorithmUsed(algorithm);
+                unique.putIfAbsent(dto.getMovie().getId(), dto);
+            }
+        }
+
+        if (unique.size() >= limit) {
+            return unique.values().stream().limit(limit).collect(Collectors.toList());
+        }
+
+        Set<Long> watchedIds = ratingRepository.findByUserId(user.getId(), PageRequest.of(0, 5000))
+                .getContent().stream()
+                .map(r -> r.getMovie().getId())
+                .collect(Collectors.toSet());
+
+        boolean minor = user.getAge() != null && user.getAge() < 18;
+        Set<String> restrictedGenres = Set.of("Horror", "Thriller", "Crime", "Mystery");
+
+        // Pool amplio ordenado por reputación: no depende del orden de inserción ni de la primera página.
+        List<Movie> pool = movieRepository
+                .findAll(PageRequest.of(0, Math.max(limit * 40, 400),
+                        Sort.by(Sort.Direction.DESC, "voteAverage")))
+                .getContent();
+
+        for (Movie movie : pool) {
+            if (unique.size() >= limit) {
+                break;
+            }
+            if (movie.getId() == null || watchedIds.contains(movie.getId()) || unique.containsKey(movie.getId())) {
+                continue;
+            }
+            if (minor && movie.getGenres() != null
+                    && movie.getGenres().stream().anyMatch(g -> restrictedGenres.contains(g.getName()))) {
+                continue;
+            }
+
+            unique.put(movie.getId(), RecommendationDto.builder()
+                    .movie(mapToDto(movie))
+                    .score(movie.getVoteAverage() != null ? movie.getVoteAverage() : BigDecimal.valueOf(7.0))
+                    .algorithmUsed(algorithm)
+                    .reason("Selección editorial: una de las películas mejor valoradas del catálogo que todavía no has visto.")
+                    .build());
+        }
+
+        return unique.values().stream().limit(limit).collect(Collectors.toList());
+    }
+
+    /**
+     * 1. FILTRADO COLABORATIVO (Basado en Usuarios con Similitud del Coseno)
+     */
+    public List<RecommendationDto> getCollaborativeRecommendations(Long targetUserId, int limit) {
+        // 1. Obtener todas las calificaciones del usuario objetivo
+        Map<Long, Double> targetRatings = new HashMap<>();
+        jdbcTemplate.query("SELECT movie_id, rating FROM ratings WHERE user_id = ?", rs -> {
+            targetRatings.put(rs.getLong("movie_id"), rs.getDouble("rating"));
+        }, targetUserId);
+
+        if (targetRatings.isEmpty()) {
+            return List.of();
+        }
+
+        // 2. Encontrar otros usuarios que hayan calificado al menos una película en común
+        // Obtener calificaciones de otros usuarios
+        String inClause = targetRatings.keySet().stream().map(String::valueOf).collect(Collectors.joining(","));
+        if (inClause.isBlank()) return List.of();
+
+        Map<Long, Map<Long, Double>> otherUserRatings = new HashMap<>();
+        jdbcTemplate.query(
+                "SELECT user_id, movie_id, rating FROM ratings WHERE movie_id IN (" + inClause + ") AND user_id <> ?",
+                rs -> {
+                    long uId = rs.getLong("user_id");
+                    long mId = rs.getLong("movie_id");
+                    double r = rs.getDouble("rating");
+                    otherUserRatings.computeIfAbsent(uId, k -> new HashMap<>()).put(mId, r);
+                },
+                targetUserId
+        );
+
+        // 3. Calcular Similitud de Coseno con cada usuario vecino
+        Map<Long, Double> userSimilarities = new HashMap<>();
+        for (Map.Entry<Long, Map<Long, Double>> entry : otherUserRatings.entrySet()) {
+            Long otherUserId = entry.getKey();
+            Map<Long, Double> otherRatings = entry.getValue();
+
+            double similarity = computeCosineSimilarity(targetRatings, otherRatings);
+            if (similarity > 0.05) {
+                userSimilarities.put(otherUserId, similarity);
+            }
+        }
+
+        if (userSimilarities.isEmpty()) {
+            return List.of();
+        }
+
+        // Seleccionar los Top 10 usuarios más similares
+        List<Long> topSimilarUsers = userSimilarities.entrySet().stream()
+                .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
+                .limit(10)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+
+        // 4. Buscar películas con calificación >= 4.0 que estos usuarios hayan visto y que targetUser NO haya visto
+        String similarUsersIn = topSimilarUsers.stream().map(String::valueOf).collect(Collectors.joining(","));
+        Map<Long, Double> candidateScores = new HashMap<>();
+        Map<Long, Double> similarityWeights = new HashMap<>();
+
+        jdbcTemplate.query(
+                "SELECT user_id, movie_id, rating FROM ratings WHERE user_id IN (" + similarUsersIn + ") AND rating >= 3.5",
+                rs -> {
+                    long uId = rs.getLong("user_id");
+                    long mId = rs.getLong("movie_id");
+                    double r = rs.getDouble("rating");
+
+                    // Solo películas no vistas por el usuario objetivo
+                    if (!targetRatings.containsKey(mId)) {
+                        double sim = userSimilarities.getOrDefault(uId, 0.0);
+                        candidateScores.put(mId, candidateScores.getOrDefault(mId, 0.0) + (r * sim));
+                        similarityWeights.put(mId, similarityWeights.getOrDefault(mId, 0.0) + sim);
+                    }
+                }
+        );
+
+        // Normalizar score y ordenar
+        List<Map.Entry<Long, Double>> ranked = candidateScores.entrySet().stream()
+                .map(e -> {
+                    double weight = similarityWeights.getOrDefault(e.getKey(), 1.0);
+                    double normalized = weight > 0 ? (e.getValue() / weight) : 0;
+                    return Map.entry(e.getKey(), normalized);
+                })
+                .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
+                .limit(limit)
+                .collect(Collectors.toList());
+
+        List<RecommendationDto> result = new ArrayList<>();
+        for (Map.Entry<Long, Double> entry : ranked) {
+            movieRepository.findById(entry.getKey()).ifPresent(m -> {
+                result.add(RecommendationDto.builder()
+                        .movie(mapToDto(m))
+                        .score(BigDecimal.valueOf(entry.getValue()).setScale(2, RoundingMode.HALF_UP))
+                        .algorithmUsed("COLLABORATIVE")
+                        .reason("Recomendado por similitud con otros usuarios a quienes les encantó esta película (calificación predicha: " +
+                                String.format(Locale.US, "%.1f", entry.getValue()) + "/5).")
+                        .build());
+            });
+        }
+
+        return result;
+    }
+
+    private double computeCosineSimilarity(Map<Long, Double> v1, Map<Long, Double> v2) {
+        double dotProduct = 0.0;
+        double norm1 = 0.0;
+        double norm2 = 0.0;
+
+        for (Map.Entry<Long, Double> e : v1.entrySet()) {
+            double val1 = e.getValue();
+            norm1 += val1 * val1;
+            if (v2.containsKey(e.getKey())) {
+                double val2 = v2.get(e.getKey());
+                dotProduct += val1 * val2;
+            }
+        }
+
+        for (double val2 : v2.values()) {
+            norm2 += val2 * val2;
+        }
+
+        if (norm1 == 0 || norm2 == 0) return 0.0;
+        return dotProduct / (Math.sqrt(norm1) * Math.sqrt(norm2));
+    }
+
+    /**
+     * 2. FILTRADO BASADO EN CONTENIDO (Géneros + Vote Average)
+     */
+    public List<RecommendationDto> getContentBasedRecommendations(Long userId, int limit) {
+        // Obtener películas que le gustaron al usuario (rating >= 3.5)
+        List<Rating> userRatings = ratingRepository.findByUserId(userId, PageRequest.of(0, 100)).getContent();
+        Set<Long> watchedMovieIds = userRatings.stream().map(r -> r.getMovie().getId()).collect(Collectors.toSet());
+
+        // Contar frecuencia de géneros favoritos de las películas bien calificadas
+        Map<Genre, Integer> genreCounts = new HashMap<>();
+        for (Rating r : userRatings) {
+            if (r.getRating().doubleValue() >= 3.5 && r.getMovie().getGenres() != null) {
+                for (Genre g : r.getMovie().getGenres()) {
+                    genreCounts.put(g, genreCounts.getOrDefault(g, 0) + 1);
+                }
+            }
+        }
+
+        // Si no tiene calificaciones altas, tomar todas las vistas
+        if (genreCounts.isEmpty()) {
+            for (Rating r : userRatings) {
+                if (r.getMovie().getGenres() != null) {
+                    for (Genre g : r.getMovie().getGenres()) {
+                        genreCounts.put(g, genreCounts.getOrDefault(g, 0) + 1);
+                    }
+                }
+            }
+        }
+
+        if (genreCounts.isEmpty()) {
+            // Sin géneros aún -> Top películas
+            return getTopTrendingRecommendations(userRepository.findById(userId).orElse(null), List.of(), limit,
+                    "Filtrado por Contenido: No hay suficientes preferencias registradas; se recomiendan las mejores valoradas.");
+        }
+
+        // Tomar los top 2 géneros favoritos
+        List<Genre> topGenres = genreCounts.entrySet().stream()
+                .sorted(Map.Entry.<Genre, Integer>comparingByValue().reversed())
+                .limit(2)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+
+        String genreNames = topGenres.stream().map(Genre::getName).collect(Collectors.joining(", "));
+
+        // Buscar películas que pertenezcan a esos géneros ordenadas por voteAverage
+        List<RecommendationDto> recommendations = new ArrayList<>();
+        for (Genre genre : topGenres) {
+            List<Movie> candidates = movieRepository.findByGenreId(genre.getId(),
+                    PageRequest.of(0, 400, Sort.by(Sort.Direction.DESC, "voteAverage"))).getContent();
+            for (Movie m : candidates) {
+                if (!watchedMovieIds.contains(m.getId()) && recommendations.stream().noneMatch(r -> r.getMovie().getId().equals(m.getId()))) {
+                    BigDecimal score = m.getVoteAverage() != null ? m.getVoteAverage() : BigDecimal.valueOf(5.0);
+                    recommendations.add(RecommendationDto.builder()
+                            .movie(mapToDto(m))
+                            .score(score)
+                            .algorithmUsed("CONTENT")
+                            .reason("Porque te gustan películas del género " + genre.getName() + " (Destacada con " + score + "★).")
+                            .build());
+                    if (recommendations.size() >= limit) break;
+                }
+            }
+            if (recommendations.size() >= limit) break;
+        }
+
+        return recommendations;
+    }
+
+    /**
+     * 3. ÁRBOL DE DECISIÓN RECURSIVO (Evaluación)
+     */
+    public List<RecommendationDto> evaluateDecisionTree(User user, int limit) {
+        List<Rating> ratingsList = ratingRepository.findByUserId(user.getId(), PageRequest.of(0, 100)).getContent();
+        Map<Long, BigDecimal> userRatings = ratingsList.stream().collect(Collectors.toMap(r -> r.getMovie().getId(), Rating::getRating, (a, b) -> a));
+        List<Movie> watchedMovies = ratingsList.stream().map(Rating::getMovie).collect(Collectors.toList());
+
+        // Identificar géneros preferidos
+        Map<Genre, Integer> genreFreq = new HashMap<>();
+        for (Movie m : watchedMovies) {
+            if (m.getGenres() != null) {
+                for (Genre g : m.getGenres()) {
+                    genreFreq.put(g, genreFreq.getOrDefault(g, 0) + 1);
+                }
+            }
+        }
+        List<Genre> topGenres = genreFreq.entrySet().stream()
+                .sorted(Map.Entry.<Genre, Integer>comparingByValue().reversed())
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+
+        return rootDecisionTree.evaluate(user, watchedMovies, userRatings, topGenres, this, limit);
+    }
+
+    // Auxiliares para el Árbol de Decisión
+    public List<RecommendationDto> getTopTrendingRecommendations(User user, List<Movie> watchedMovies, int limit, String reason) {
+        Set<Long> watchedIds = watchedMovies != null ? watchedMovies.stream().map(Movie::getId).collect(Collectors.toSet()) : Set.of();
+        List<Movie> trending = movieRepository.findAll(PageRequest.of(0, Math.max(limit * 10, 200),
+                        Sort.by(Sort.Direction.DESC, "voteAverage"))).getContent().stream()
+                .filter(m -> !watchedIds.contains(m.getId()))
+                .limit(limit)
+                .collect(Collectors.toList());
+
+        return trending.stream().map(m -> RecommendationDto.builder()
+                .movie(mapToDto(m))
+                .score(m.getVoteAverage() != null ? m.getVoteAverage() : BigDecimal.valueOf(7.0))
+                .algorithmUsed("DECISION_TREE")
+                .reason(reason)
+                .build()
+        ).collect(Collectors.toList());
+    }
+
+    public List<RecommendationDto> getContentBasedForMinor(User user, List<Movie> watchedMovies, List<Genre> topGenres, int limit, String reason) {
+        Set<Long> watchedIds = watchedMovies != null ? watchedMovies.stream().map(Movie::getId).collect(Collectors.toSet()) : Set.of();
+        Set<String> restrictedGenres = Set.of("Horror", "Thriller", "Crime", "Mystery");
+
+        List<Movie> candidateMovies = movieRepository.findAll(PageRequest.of(0, 300)).getContent();
+
+        List<Movie> filtered = candidateMovies.stream()
+                .filter(m -> !watchedIds.contains(m.getId()))
+                .filter(m -> m.getGenres() == null || m.getGenres().stream().noneMatch(g -> restrictedGenres.contains(g.getName())))
+                .sorted(Comparator.comparing(Movie::getVoteAverage, Comparator.nullsLast(Comparator.reverseOrder())))
+                .limit(limit)
+                .collect(Collectors.toList());
+
+        return filtered.stream().map(m -> RecommendationDto.builder()
+                .movie(mapToDto(m))
+                .score(m.getVoteAverage() != null ? m.getVoteAverage() : BigDecimal.valueOf(6.5))
+                .algorithmUsed("DECISION_TREE")
+                .reason(reason)
+                .build()
+        ).collect(Collectors.toList());
+    }
+
+    private void saveRecommendationLogs(User user, List<RecommendationDto> recommendations, String algorithm) {
+        try {
+            List<RecommendationLog> logs = new ArrayList<>();
+            BigDecimal maxScore = new BigDecimal("9.9999");
+            for (RecommendationDto dto : recommendations) {
+                BigDecimal logScore = dto.getScore();
+                if (logScore != null) {
+                    // La columna score es DECIMAL(5,4): evita overflow cuando voteAverage llega a 10.
+                    logScore = logScore.max(BigDecimal.ZERO).min(maxScore);
+                }
+                BigDecimal finalScore = logScore;
+                movieRepository.findById(dto.getMovie().getId()).ifPresent(m -> {
+                    logs.add(RecommendationLog.builder()
+                            .user(user)
+                            .movie(m)
+                            .score(finalScore)
+                            .algorithmUsed(algorithm)
+                            .reason(dto.getReason())
+                            .build());
+                });
+            }
+            if (!logs.isEmpty()) {
+                recommendationLogRepository.saveAll(logs);
+            }
+        } catch (Exception e) {
+            log.warn("Error guardando logs de recomendación: {}", e.getMessage());
+        }
+    }
+
+    private MovieDto mapToDto(Movie movie) {
+        return MovieDto.builder()
+                .id(movie.getId())
+                .tmdbId(movie.getTmdbId())
+                .title(movie.getTitle())
+                .overview(movie.getOverview())
+                .releaseDate(movie.getReleaseDate())
+                .posterPath(movie.getPosterPath())
+                .backdropPath(movie.getBackdropPath())
+                .runtime(movie.getRuntime())
+                .voteAverage(movie.getVoteAverage())
+                .trailerUrl(movie.getTrailerUrl())
+                .videoUrl(movie.getVideoUrl())
+                .genres(movie.getGenres() != null ?
+                        movie.getGenres().stream().map(Genre::getName).collect(Collectors.toList()) :
+                        List.of())
+                .build();
+    }
+}

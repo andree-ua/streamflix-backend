@@ -1,0 +1,66 @@
+# ============================================================
+# Build - Maven / Java
+# ============================================================
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+*.class
+
+# ============================================================
+# IDEs
+# ============================================================
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+out/
+
+### Eclipse ###
+.classpath
+.project
+.settings/
+bin/
+.metadata/
+
+### VS Code ###
+.vscode/
+
+### NetBeans ###
+nbproject/private/
+nbbuild/
+dist/
+nbdist/
+.nb-gradle/
+
+# ============================================================
+# Sistema operativo
+# ============================================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ============================================================
+# Logs y temporales
+# ============================================================
+*.log
+logs/
+*.tmp
+*.bak
+*.swp
+*~
+
+# ============================================================
+# Secretos / configuracion local
+# ============================================================
+.env
+.env.*
+application-prod.properties
+application-local.properties
+application-secret.properties
+
+# ============================================================
+# Docker local
+# ============================================================
+docker-compose.override.yml
