@@ -24,6 +24,16 @@ public class RecommendationService {
 
     private static final Logger log = LoggerFactory.getLogger(RecommendationService.class);
 
+    /**
+     * Tope de candidatos que el motor carga en memoria por peticion.
+     * Render free tiene 512 MB: procesar todo el catalogo con findAll() puede
+     * provocar OutOfMemory. 100 es suficiente para un Top N de hasta 50.
+     */
+    private static final int MAX_CANDIDATE_POOL = 100;
+
+    /** Tope duro de recomendaciones devueltas, aunque el cliente pida mas. */
+    private static final int MAX_RECOMMENDATIONS = 50;
+
     @Autowired
     private MovieRepository movieRepository;
 
@@ -110,25 +120,28 @@ public class RecommendationService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new RuntimeException("Usuario no encontrado con ID: " + userId));
 
+        // Limita el trabajo en memoria sin importar lo que envie el cliente.
+        int safeLimit = Math.max(1, Math.min(limit, MAX_RECOMMENDATIONS));
+
         List<RecommendationDto> recommendations;
         String algo = algorithm != null ? algorithm.toUpperCase() : "DECISION_TREE";
 
         switch (algo) {
             case "COLLABORATIVE":
-                recommendations = getCollaborativeRecommendations(userId, limit);
+                recommendations = getCollaborativeRecommendations(userId, safeLimit);
                 break;
             case "CONTENT":
-                recommendations = getContentBasedRecommendations(userId, limit);
+                recommendations = getContentBasedRecommendations(userId, safeLimit);
                 break;
             case "DECISION_TREE":
             default:
-                recommendations = evaluateDecisionTree(user, limit);
+                recommendations = evaluateDecisionTree(user, safeLimit);
                 algo = "DECISION_TREE";
                 break;
         }
 
         // Garantiza que el motor nunca devuelva una selección vacía mientras exista catálogo
-        recommendations = ensureMinimum(user, recommendations, limit, algo);
+        recommendations = ensureMinimum(user, recommendations, safeLimit, algo);
 
         // Guardar logs en la tabla recommendations_log
         saveRecommendationLogs(user, recommendations, algo);
@@ -165,9 +178,9 @@ public class RecommendationService {
         boolean minor = user.getAge() != null && user.getAge() < 18;
         Set<String> restrictedGenres = Set.of("Horror", "Thriller", "Crime", "Mystery");
 
-        // Pool amplio ordenado por reputación: no depende del orden de inserción ni de la primera página.
+        // Pool acotado y reproducible: solo peliculas con video valido.
         List<Movie> pool = movieRepository
-                .findAll(PageRequest.of(0, Math.max(limit * 40, 400),
+                .findAllWithValidVideo(PageRequest.of(0, MAX_CANDIDATE_POOL,
                         Sort.by(Sort.Direction.DESC, "voteAverage")))
                 .getContent();
 
@@ -365,8 +378,8 @@ public class RecommendationService {
         // Buscar películas que pertenezcan a esos géneros ordenadas por voteAverage
         List<RecommendationDto> recommendations = new ArrayList<>();
         for (Genre genre : topGenres) {
-            List<Movie> candidates = movieRepository.findByGenreId(genre.getId(),
-                    PageRequest.of(0, 400, Sort.by(Sort.Direction.DESC, "voteAverage"))).getContent();
+            List<Movie> candidates = movieRepository.findByGenreIdWithValidVideo(genre.getId(),
+                    PageRequest.of(0, MAX_CANDIDATE_POOL, Sort.by(Sort.Direction.DESC, "voteAverage"))).getContent();
             for (Movie m : candidates) {
                 if (!watchedMovieIds.contains(m.getId()) && recommendations.stream().noneMatch(r -> r.getMovie().getId().equals(m.getId()))) {
                     BigDecimal score = m.getVoteAverage() != null ? m.getVoteAverage() : BigDecimal.valueOf(5.0);
@@ -413,7 +426,7 @@ public class RecommendationService {
     // Auxiliares para el Árbol de Decisión
     public List<RecommendationDto> getTopTrendingRecommendations(User user, List<Movie> watchedMovies, int limit, String reason) {
         Set<Long> watchedIds = watchedMovies != null ? watchedMovies.stream().map(Movie::getId).collect(Collectors.toSet()) : Set.of();
-        List<Movie> trending = movieRepository.findAll(PageRequest.of(0, Math.max(limit * 10, 200),
+        List<Movie> trending = movieRepository.findAllWithValidVideo(PageRequest.of(0, MAX_CANDIDATE_POOL,
                         Sort.by(Sort.Direction.DESC, "voteAverage"))).getContent().stream()
                 .filter(m -> !watchedIds.contains(m.getId()))
                 .limit(limit)
@@ -432,7 +445,9 @@ public class RecommendationService {
         Set<Long> watchedIds = watchedMovies != null ? watchedMovies.stream().map(Movie::getId).collect(Collectors.toSet()) : Set.of();
         Set<String> restrictedGenres = Set.of("Horror", "Thriller", "Crime", "Mystery");
 
-        List<Movie> candidateMovies = movieRepository.findAll(PageRequest.of(0, 300)).getContent();
+        List<Movie> candidateMovies = movieRepository
+                .findAllWithValidVideo(PageRequest.of(0, MAX_CANDIDATE_POOL))
+                .getContent();
 
         List<Movie> filtered = candidateMovies.stream()
                 .filter(m -> !watchedIds.contains(m.getId()))

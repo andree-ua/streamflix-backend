@@ -24,7 +24,8 @@ public class MovieService {
 
     @Transactional(readOnly = true)
     public Page<MovieDto> getAllMovies(Pageable pageable) {
-        return movieRepository.findAll(pageable).map(this::mapToDto);
+        // Solo titulos con video_url valida: el catalogo publico debe ser reproducible.
+        return movieRepository.findAllWithValidVideo(pageable).map(this::mapToDto);
     }
 
     @Transactional(readOnly = true)
