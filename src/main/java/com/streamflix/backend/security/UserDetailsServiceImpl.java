@@ -1,8 +1,10 @@
 package com.streamflix.backend.security;
 
+import com.streamflix.backend.model.Status;
 import com.streamflix.backend.model.User;
 import com.streamflix.backend.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.authentication.DisabledException;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.core.userdetails.UserDetailsService;
@@ -24,9 +26,16 @@ public class UserDetailsServiceImpl implements UserDetailsService {
         User user = userRepository.findByEmail(email)
             .orElseThrow(() -> new UsernameNotFoundException("User not found with email: " + email));
 
+        // Solo las cuentas ACTIVE pueden autenticarse.
+        // PENDING (waitlist), PENDING_ACTIVATION y BANNED quedan bloqueadas.
+        if (user.getStatus() != Status.ACTIVE) {
+            throw new DisabledException("La cuenta no está activa: " + user.getStatus());
+        }
+
         return org.springframework.security.core.userdetails.User.builder()
             .username(user.getEmail())
-            .password(user.getPasswordHash())
+            // Los usuarios en waitlist pueden no tener passwordHash todavía.
+            .password(user.getPasswordHash() == null ? "" : user.getPasswordHash())
             .authorities(List.of(new SimpleGrantedAuthority("ROLE_" + user.getRole().name())))
             .build();
     }

@@ -96,6 +96,13 @@
             <version>1.10.0</version>
         </dependency>
 
+        <!-- Resend - correo transaccional via API HTTP (Render bloquea SMTP) -->
+        <dependency>
+            <groupId>com.resend</groupId>
+            <artifactId>resend-java</artifactId>
+            <version>4.4.0</version>
+        </dependency>
+
         <!-- Jackson Databind (included with starter-web, explicitly for parsing JSON strings if needed) -->
 
         <!-- Test -->

@@ -8,9 +8,11 @@ import com.streamflix.backend.repository.MovieRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.List;
 import java.util.stream.Collectors;
 
 @Service
@@ -32,7 +34,35 @@ public class MovieService {
     public MovieDto getMovieById(Long id) {
         Movie movie = movieRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("Película no encontrada con ID: " + id));
+
+        // Soft delete: una pelicula oculta se comporta como inexistente en la API publica.
+        if (movie.isHidden()) {
+            throw new RuntimeException("Película no encontrada con ID: " + id);
+        }
         return mapToDto(movie);
+    }
+
+    /**
+     * Listado completo para el panel de administracion (incluye ocultas).
+     */
+    @Transactional(readOnly = true)
+    public List<MovieDto> getAllMoviesForAdmin() {
+        return movieRepository.findAll(Sort.by(Sort.Direction.ASC, "id"))
+                .stream()
+                .map(this::mapToDto)
+                .toList();
+    }
+
+    /**
+     * Soft delete de una pelicula. No borra la fila ni sus relaciones.
+     */
+    @Transactional
+    public MovieDto hideMovie(Long id) {
+        Movie movie = movieRepository.findById(id)
+                .orElseThrow(() -> new RuntimeException("Película no encontrada con ID: " + id));
+
+        movie.setHidden(true);
+        return mapToDto(movieRepository.save(movie));
     }
 
     /**
@@ -51,7 +81,8 @@ public class MovieService {
 
     @Transactional(readOnly = true)
     public Page<MovieDto> searchMovies(String query, Pageable pageable) {
-        return movieRepository.findByTitleContainingIgnoreCase(query, pageable).map(this::mapToDto);
+        return movieRepository.findByTitleContainingIgnoreCaseAndIsHiddenFalse(query, pageable)
+                .map(this::mapToDto);
     }
 
     /**
@@ -81,6 +112,7 @@ public class MovieService {
                 .voteAverage(movie.getVoteAverage())
                 .trailerUrl(movie.getTrailerUrl())
                 .videoUrl(movie.getVideoUrl())
+                .isHidden(movie.isHidden())
                 .genres(movie.getGenres() != null ?
                         movie.getGenres().stream().map(Genre::getName).collect(Collectors.toList()) :
                         null)

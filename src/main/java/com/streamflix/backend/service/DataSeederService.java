@@ -345,7 +345,7 @@ public class DataSeederService {
                     Long dbUserId = userCache.get(userEmail);
                     if (dbUserId == null) {
                         jdbcTemplate.update(
-                                "INSERT INTO users (email, name, password_hash, role, created_at) VALUES (?, ?, ?, 'USER', NOW())",
+                                "INSERT INTO users (email, name, password_hash, role, status, created_at, updated_at) VALUES (?, ?, ?, 'CLIENTE', 'ACTIVE', NOW(), NOW())",
                                 userEmail, "User " + mlUserId, defaultPassHash
                         );
                         dbUserId = jdbcTemplate.queryForObject("SELECT id FROM users WHERE email = ?", Long.class, userEmail);

@@ -1,11 +1,13 @@
 package com.streamflix.backend.config;
 
-import com.streamflix.backend.security.JwtAuthFilter;
+import com.streamflix.backend.security.JwtAuthenticationFilter;
 import com.streamflix.backend.security.UserDetailsServiceImpl;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
@@ -26,6 +28,15 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 
+/**
+ * Seguridad Fase 2B: JWT en cookies HttpOnly + Spring Security 6.
+ *
+ * Publico:  POST /api/auth/register, POST /api/auth/login, POST /api/auth/logout
+ *           GET  /api/movies/**
+ * Privado:  el resto de /api/** (CLIENTE o ADMIN). /api/admin/** exige ADMIN.
+ *
+ * No se usa WebSecurityConfigurerAdapter (deprecado desde Spring Security 5.7).
+ */
 @Configuration
 @EnableWebSecurity
 @EnableMethodSecurity
@@ -35,36 +46,47 @@ public class SecurityConfig {
     private UserDetailsServiceImpl userDetailsService;
 
     @Autowired
-    private JwtAuthFilter jwtAuthFilter;
+    private JwtAuthenticationFilter jwtAuthenticationFilter;
 
-    /** Orígenes exactos permitidos, configurables en application.properties (separados por coma). */
+    /** Origenes exactos permitidos, configurables por variable de entorno. */
     @Value("${app.cors.allowed-origins:http://localhost:5173}")
     private String allowedOrigins;
 
-    /**
-     * Patrones de orígenes permitidos (soporta comodines como https://*.onrender.com).
-     * Configurable por variable de entorno CORS_ALLOWED_ORIGIN_PATTERNS.
-     */
+    /** Patrones (ej. https://*.onrender.com), configurables por variable de entorno. */
     @Value("${app.cors.allowed-origin-patterns:https://*.onrender.com}")
     private String allowedOriginPatterns;
 
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
+            // Stateless + cookies HttpOnly SameSite=None; Secure (frontend y backend
+            // en dominios distintos). CSRF se desactiva porque no hay Authorization
+            // header ni sesion implicita; con SameSite=None conviene evaluar un
+            // token CSRF en una fase posterior.
             .csrf(AbstractHttpConfigurer::disable)
             .cors(cors -> cors.configurationSource(corsConfigurationSource()))
             .sessionManagement(session ->
                 session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
-                .requestMatchers("/api/auth/**").permitAll()
-                .requestMatchers("/api/public/**").permitAll()
-                .requestMatchers("/api/movies/**").permitAll()
-                .requestMatchers("/api/admin/**").permitAll()
-                .requestMatchers("/api/recommendations/**").permitAll()
-                .anyRequest().authenticated()
+                .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+                .requestMatchers(HttpMethod.POST,
+                    "/api/auth/register",
+                    "/api/auth/login",
+                    "/api/auth/logout",
+                    "/api/auth/setup-password").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/movies/**").permitAll()
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .requestMatchers("/api/**").hasAnyRole("CLIENTE", "ADMIN")
+                .anyRequest().permitAll()
+            )
+            .exceptionHandling(ex -> ex
+                .authenticationEntryPoint((request, response, authException) ->
+                    writeJsonError(response, HttpServletResponse.SC_UNAUTHORIZED, "No autenticado"))
+                .accessDeniedHandler((request, response, accessDeniedException) ->
+                    writeJsonError(response, HttpServletResponse.SC_FORBIDDEN, "Acceso denegado"))
             )
             .authenticationProvider(authenticationProvider())
-            .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
+            .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
     }
@@ -91,8 +113,8 @@ public class SecurityConfig {
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration config = new CorsConfiguration();
 
-        // setAllowedOriginPatterns acepta tanto orígenes exactos como comodines
-        // (ej. https://*.onrender.com) y es compatible con allowCredentials=true.
+        // setAllowedOriginPatterns acepta origenes exactos y comodines,
+        // y es compatible con allowCredentials(true).
         List<String> origins = Arrays.stream(allowedOrigins.split(","))
                 .map(String::trim)
                 .filter(origin -> !origin.isEmpty())
@@ -108,11 +130,20 @@ public class SecurityConfig {
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"));
         config.setAllowedHeaders(List.of("*"));
         config.setExposedHeaders(List.of("Authorization", "Content-Disposition"));
+        // Necesario para que el navegador acepte/envie las cookies de auth.
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", config);
         return source;
+    }
+
+    private static void writeJsonError(HttpServletResponse response, int status, String message)
+            throws java.io.IOException {
+        response.setStatus(status);
+        response.setContentType("application/json");
+        response.setCharacterEncoding("UTF-8");
+        response.getWriter().write("{\"status\":" + status + ",\"message\":\"" + message + "\"}");
     }
 }

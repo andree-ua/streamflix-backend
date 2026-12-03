@@ -13,19 +13,31 @@ import java.util.Optional;
 @Repository
 public interface MovieRepository extends JpaRepository<Movie, Long> {
     Optional<Movie> findByTmdbId(Integer tmdbId);
-    Page<Movie> findByTitleContainingIgnoreCase(String title, Pageable pageable);
 
     /**
-     * Catalogo publico: solo peliculas reproducibles (video_url no nula ni vacia).
-     * Evita que el frontend reciba titulos que no se pueden reproducir.
+     * Catalogo publico: solo peliculas visibles y reproducibles
+     * (video_url no nula ni vacia).
      */
-    @Query("SELECT m FROM Movie m WHERE m.videoUrl IS NOT NULL AND TRIM(m.videoUrl) <> ''")
+    @Query("SELECT m FROM Movie m WHERE m.isHidden = false "
+            + "AND m.videoUrl IS NOT NULL AND TRIM(m.videoUrl) <> ''")
     Page<Movie> findAllWithValidVideo(Pageable pageable);
 
     @Query("SELECT m FROM Movie m JOIN m.genres g WHERE g.id = :genreId "
+            + "AND m.isHidden = false "
             + "AND m.videoUrl IS NOT NULL AND TRIM(m.videoUrl) <> ''")
     Page<Movie> findByGenreIdWithValidVideo(@Param("genreId") Long genreId, Pageable pageable);
 
-    @Query("SELECT m FROM Movie m JOIN m.genres g WHERE g.id = :genreId")
+    @Query("SELECT m FROM Movie m JOIN m.genres g WHERE g.id = :genreId "
+            + "AND m.isHidden = false")
     Page<Movie> findByGenreId(@Param("genreId") Long genreId, Pageable pageable);
+
+    /**
+     * Busqueda publica: excluye las peliculas ocultas por un administrador.
+     */
+    Page<Movie> findByTitleContainingIgnoreCaseAndIsHiddenFalse(String title, Pageable pageable);
+
+    /**
+     * Fallback del catalogo de tendencias: peliculas visibles.
+     */
+    Page<Movie> findByIsHiddenFalse(Pageable pageable);
 }

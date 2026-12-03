@@ -1,10 +1,16 @@
 package com.streamflix.backend.controller;
 
+import com.streamflix.backend.dto.AuthResponse;
+import com.streamflix.backend.dto.MovieDto;
+import com.streamflix.backend.service.AuthService;
 import com.streamflix.backend.service.DataSeederService;
+import com.streamflix.backend.service.MovieService;
+import com.streamflix.backend.service.TrendingService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -19,6 +25,61 @@ public class AdminController {
 
     @Autowired
     private com.streamflix.backend.service.VideoCatalogImportService videoCatalogImportService;
+
+    @Autowired
+    private AuthService authService;
+
+    @Autowired
+    private MovieService movieService;
+
+    @Autowired
+    private TrendingService trendingService;
+
+    /**
+     * Lista todos los usuarios (PENDING, PENDING_ACTIVATION, ACTIVE y BANNED)
+     * con datos publicos, sin hashes ni tokens.
+     */
+    @GetMapping("/users")
+    public ResponseEntity<List<AuthResponse>> getAllUsers() {
+        return ResponseEntity.ok(authService.getAllUsers());
+    }
+
+    /**
+     * Banea a un usuario (status BANNED). Solo accesible para ADMIN.
+     */
+    @DeleteMapping("/users/{id}")
+    public ResponseEntity<AuthResponse> banUser(@PathVariable Long id) {
+        return ResponseEntity.ok(authService.banUser(id));
+    }
+
+    /**
+     * Listado completo de peliculas para el panel de administracion.
+     * Incluye las ocultas para poder auditarlas.
+     */
+    @GetMapping("/movies")
+    public ResponseEntity<List<MovieDto>> getAllMovies() {
+        return ResponseEntity.ok(movieService.getAllMoviesForAdmin());
+    }
+
+    /**
+     * Soft delete de una pelicula: isHidden = true. La fila se conserva.
+     */
+    @PutMapping("/movies/{id}/hide")
+    public ResponseEntity<MovieDto> hideMovie(@PathVariable Long id) {
+        MovieDto hidden = movieService.hideMovie(id);
+        trendingService.invalidateCache();
+        return ResponseEntity.ok(hidden);
+    }
+
+    /**
+     * Aprueba a un usuario PENDING: cambia su status a PENDING_ACTIVATION,
+     * genera un token UUID de 24h y le envia el correo de activacion.
+     * Solo accesible para ADMIN (ver SecurityConfig).
+     */
+    @PutMapping("/approve/{userId}")
+    public ResponseEntity<AuthResponse> approveUser(@PathVariable Long userId) {
+        return ResponseEntity.ok(authService.approveUser(userId));
+    }
 
     /**
      * Importa las 91 URLs del catálogo (data/video_url_review.csv) a la tabla

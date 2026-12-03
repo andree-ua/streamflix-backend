@@ -51,6 +51,14 @@ public class Movie {
     @Column(name = "video_url", length = 2048)
     private String videoUrl;
 
+    /**
+     * Soft delete: las peliculas ocultas no se sirven en el catalogo publico,
+     * pero se conservan para auditoria y para el panel de administracion.
+     */
+    @Column(name = "is_hidden", nullable = false, columnDefinition = "boolean default false")
+    @Builder.Default
+    private boolean isHidden = false;
+
     @ManyToMany(fetch = FetchType.LAZY)
     @JoinTable(
         name = "movie_genres",

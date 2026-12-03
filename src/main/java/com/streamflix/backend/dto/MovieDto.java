@@ -29,5 +29,7 @@ public class MovieDto {
     @JsonAlias("video_url")
     private String videoUrl;
 
+    private Boolean isHidden;
+
     private List<String> genres;
 }

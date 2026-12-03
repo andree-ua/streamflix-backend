@@ -151,7 +151,8 @@ public class TrendingService {
         for (TmdbService.TmdbMovie source : collected.values()) {
             try {
                 Movie saved = upsert(source);
-                if (saved != null) {
+                // Un titulo oculto sigue oculto aunque TMDB lo devuelva como tendencia.
+                if (saved != null && !saved.isHidden()) {
                     result.add(movieService.mapToDto(saved));
                 }
             } catch (Exception e) {
@@ -239,6 +240,7 @@ public class TrendingService {
 
         for (Integer tmdbId : CURATED_TMDB_IDS) {
             movieRepository.findByTmdbId(tmdbId)
+                    .filter(movie -> !movie.isHidden())
                     .map(movieService::mapToDto)
                     .ifPresent(dto -> result.put(dto.getId(), dto));
         }
@@ -247,7 +249,7 @@ public class TrendingService {
             Pageable pageable = PageRequest.of(
                     0, CATALOG_SIZE, Sort.by(Sort.Direction.DESC, "voteAverage")
             );
-            for (Movie movie : movieRepository.findAll(pageable).getContent()) {
+            for (Movie movie : movieRepository.findByIsHiddenFalse(pageable).getContent()) {
                 MovieDto dto = movieService.mapToDto(movie);
                 result.putIfAbsent(dto.getId(), dto);
                 if (result.size() >= CATALOG_SIZE) {
