@@ -8,11 +8,20 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.util.List;
 import java.util.Optional;
 
 @Repository
 public interface MovieRepository extends JpaRepository<Movie, Long> {
     Optional<Movie> findByTmdbId(Integer tmdbId);
+
+    /**
+     * Catalogo de administracion: solo peliculas con video valido.
+     * Incluye las ocultas para poder auditarlas.
+     */
+    @Query("SELECT m FROM Movie m WHERE m.videoUrl IS NOT NULL "
+            + "AND TRIM(m.videoUrl) <> '' ORDER BY m.id ASC")
+    List<Movie> findAllWithValidVideoForAdmin();
 
     /**
      * Catalogo publico: solo peliculas visibles y reproducibles

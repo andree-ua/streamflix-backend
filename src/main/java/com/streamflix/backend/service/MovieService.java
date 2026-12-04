@@ -8,7 +8,6 @@ import com.streamflix.backend.repository.MovieRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
-import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -43,11 +42,12 @@ public class MovieService {
     }
 
     /**
-     * Listado completo para el panel de administracion (incluye ocultas).
+     * Listado para el panel de administracion: solo peliculas reproducibles
+     * (video_url valida). Incluye las ocultas para poder auditarlas.
      */
     @Transactional(readOnly = true)
     public List<MovieDto> getAllMoviesForAdmin() {
-        return movieRepository.findAll(Sort.by(Sort.Direction.ASC, "id"))
+        return movieRepository.findAllWithValidVideoForAdmin()
                 .stream()
                 .map(this::mapToDto)
                 .toList();
