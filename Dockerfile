@@ -39,4 +39,7 @@ EXPOSE 8080
 #   - MaxRAMPercentage=60.0 -> la JVM usa como maximo ~300 MB y deja el
 #     resto al sistema operativo (evita OOM kills del contenedor).
 #   - UseSerialGC -> GC mas eficiente con 1 solo nucleo y poca memoria.
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60.0", "-XX:+UseSerialGC", "-jar", "app.jar"]
+#   - TieredStopAtLevel=1 -> arranque mas rapido (menos JIT en cold start).
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=60.0 -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dspring.jmx.enabled=false -Djava.security.egd=file:/dev/./urandom"
+
+ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
