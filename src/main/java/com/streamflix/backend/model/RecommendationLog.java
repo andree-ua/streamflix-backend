@@ -7,8 +7,19 @@ import org.hibernate.annotations.CreationTimestamp;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
+/**
+ * Log de recomendaciones POR PERFIL.
+ *
+ * Cada perfil tiene gustos distintos aunque compartan cuenta, así que el motor
+ * registra y consulta los logs con profile_id.
+ */
 @Entity
-@Table(name = "recommendations_log")
+@Table(
+    name = "recommendations_log",
+    indexes = {
+        @Index(name = "idx_recommendations_profile", columnList = "profile_id")
+    }
+)
 @Getter
 @Setter
 @NoArgsConstructor
@@ -20,9 +31,9 @@ public class RecommendationLog {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @ManyToOne(fetch = FetchType.LAZY, optional = false)
-    @JoinColumn(name = "user_id", nullable = false)
-    private User user;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "profile_id")
+    private Profile profile;
 
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "movie_id", nullable = false)

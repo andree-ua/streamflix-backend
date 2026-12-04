@@ -41,10 +41,13 @@ public class RecommendationService {
     private UserRepository userRepository;
 
     @Autowired
+    private ProfileRepository profileRepository;
+
+    @Autowired
     private RatingRepository ratingRepository;
 
     @Autowired
-    private RecommendationLogRepository recommendationLogRepository;
+    private RecommendationLogService recommendationLogService;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -115,10 +118,17 @@ public class RecommendationService {
     /**
      * Endpoint central para obtener recomendaciones según el algoritmo especificado.
      */
+    /**
+     * El motor ahora se ejecuta POR PERFIL. El perfil pertenece a una cuenta;
+     * las calificaciones siguen siendo de la cuenta, pero los logs se guardan
+     * con profile_id.
+     */
     @Transactional
-    public List<RecommendationDto> getRecommendations(Long userId, String algorithm, int limit) {
-        User user = userRepository.findById(userId)
-                .orElseThrow(() -> new RuntimeException("Usuario no encontrado con ID: " + userId));
+    public List<RecommendationDto> getRecommendations(Long profileId, String algorithm, int limit) {
+        Profile profile = profileRepository.findById(profileId)
+                .orElseThrow(() -> new RuntimeException("Perfil no encontrado con ID: " + profileId));
+        User user = profile.getUser();
+        Long userId = user.getId();
 
         // Limita el trabajo en memoria sin importar lo que envie el cliente.
         int safeLimit = Math.max(1, Math.min(limit, MAX_RECOMMENDATIONS));
@@ -143,8 +153,13 @@ public class RecommendationService {
         // Garantiza que el motor nunca devuelva una selección vacía mientras exista catálogo
         recommendations = ensureMinimum(user, recommendations, safeLimit, algo);
 
-        // Guardar logs en la tabla recommendations_log
-        saveRecommendationLogs(user, recommendations, algo);
+        // Guardar logs con el perfil activo, en transacción independiente:
+        // un fallo de auditoría no debe tumbar la respuesta al usuario.
+        try {
+            recommendationLogService.saveLogs(profile.getId(), recommendations, algo);
+        } catch (Exception e) {
+            log.warn("No se pudieron guardar los logs de recomendación: {}", e.getMessage());
+        }
 
         return recommendations;
     }
@@ -463,35 +478,6 @@ public class RecommendationService {
                 .reason(reason)
                 .build()
         ).collect(Collectors.toList());
-    }
-
-    private void saveRecommendationLogs(User user, List<RecommendationDto> recommendations, String algorithm) {
-        try {
-            List<RecommendationLog> logs = new ArrayList<>();
-            BigDecimal maxScore = new BigDecimal("9.9999");
-            for (RecommendationDto dto : recommendations) {
-                BigDecimal logScore = dto.getScore();
-                if (logScore != null) {
-                    // La columna score es DECIMAL(5,4): evita overflow cuando voteAverage llega a 10.
-                    logScore = logScore.max(BigDecimal.ZERO).min(maxScore);
-                }
-                BigDecimal finalScore = logScore;
-                movieRepository.findById(dto.getMovie().getId()).ifPresent(m -> {
-                    logs.add(RecommendationLog.builder()
-                            .user(user)
-                            .movie(m)
-                            .score(finalScore)
-                            .algorithmUsed(algorithm)
-                            .reason(dto.getReason())
-                            .build());
-                });
-            }
-            if (!logs.isEmpty()) {
-                recommendationLogRepository.saveAll(logs);
-            }
-        } catch (Exception e) {
-            log.warn("Error guardando logs de recomendación: {}", e.getMessage());
-        }
     }
 
     private MovieDto mapToDto(Movie movie) {

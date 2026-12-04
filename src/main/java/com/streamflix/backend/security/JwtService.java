@@ -30,21 +30,26 @@ public class JwtService {
     private static final Logger log = LoggerFactory.getLogger(JwtService.class);
 
     static final String CLAIM_TYPE = "type";
+    static final String CLAIM_PROFILE_ID = "profileId";
     static final String TYPE_ACCESS = "access";
     static final String TYPE_REFRESH = "refresh";
+    static final String TYPE_PROFILE = "profile";
 
     private final SecretKey signingKey;
     private final long accessExpirationMs;
     private final long refreshExpirationMs;
+    private final long profileExpirationMs;
 
     public JwtService(
             @Value("${app.jwt.secret}") String secret,
             @Value("${app.jwt.access-expiration-ms:900000}") long accessExpirationMs,
-            @Value("${app.jwt.refresh-expiration-ms:604800000}") long refreshExpirationMs) {
+            @Value("${app.jwt.refresh-expiration-ms:604800000}") long refreshExpirationMs,
+            @Value("${app.jwt.profile-expiration-ms:43200000}") long profileExpirationMs) {
         // HS256 exige una clave de al menos 256 bits (32 bytes).
         this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
         this.accessExpirationMs = accessExpirationMs;
         this.refreshExpirationMs = refreshExpirationMs;
+        this.profileExpirationMs = profileExpirationMs;
     }
 
     public String generateAccessToken(String email) {
@@ -53,6 +58,22 @@ public class JwtService {
 
     public String generateRefreshToken(String email) {
         return buildToken(email, TYPE_REFRESH, refreshExpirationMs);
+    }
+
+    /**
+     * Token TEMPORAL de perfil. Solo acredita que el PIN de ese perfil fue
+     * validado; no sustituye al access token de la cuenta.
+     */
+    public String generateProfileToken(String email, Long profileId) {
+        Date now = new Date();
+        return Jwts.builder()
+            .setSubject(email)
+            .claim(CLAIM_TYPE, TYPE_PROFILE)
+            .claim(CLAIM_PROFILE_ID, profileId)
+            .setIssuedAt(now)
+            .setExpiration(new Date(now.getTime() + profileExpirationMs))
+            .signWith(signingKey, SignatureAlgorithm.HS256)
+            .compact();
     }
 
     private String buildToken(String subject, String type, long expirationMs) {
@@ -81,6 +102,28 @@ public class JwtService {
         }
     }
 
+    /** Devuelve true solo si el token es válido y es un token de perfil. */
+    public boolean isProfileToken(String token) {
+        try {
+            Claims claims = parseClaims(token);
+            return TYPE_PROFILE.equals(claims.get(CLAIM_TYPE, String.class));
+        } catch (JwtException | IllegalArgumentException ex) {
+            log.debug("Invalid profile token: {}", ex.getMessage());
+            return false;
+        }
+    }
+
+    /** Extrae el profileId del token temporal (null si no es válido). */
+    public Long extractProfileId(String token) {
+        try {
+            Claims claims = parseClaims(token);
+            Number value = claims.get(CLAIM_PROFILE_ID, Number.class);
+            return value == null ? null : value.longValue();
+        } catch (JwtException | IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
     /** Valida firma y expiracion del token (sin importar su tipo). */
     public boolean validateToken(String token) {
         try {
@@ -94,6 +137,10 @@ public class JwtService {
 
     public long getRefreshExpirationMs() {
         return refreshExpirationMs;
+    }
+
+    public long getProfileExpirationMs() {
+        return profileExpirationMs;
     }
 
     private Claims parseClaims(String token) {

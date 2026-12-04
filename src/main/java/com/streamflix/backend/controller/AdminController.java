@@ -1,6 +1,8 @@
 package com.streamflix.backend.controller;
 
-import com.streamflix.backend.dto.AuthResponse;
+import com.streamflix.backend.dto.AdminUserResponse;
+import com.streamflix.backend.dto.AdminUserUpdateRequest;
+import com.streamflix.backend.dto.ApproveUserResponse;
 import com.streamflix.backend.dto.MovieDto;
 import com.streamflix.backend.service.AuthService;
 import com.streamflix.backend.service.DataSeederService;
@@ -40,15 +42,25 @@ public class AdminController {
      * con datos publicos, sin hashes ni tokens.
      */
     @GetMapping("/users")
-    public ResponseEntity<List<AuthResponse>> getAllUsers() {
+    public ResponseEntity<List<AdminUserResponse>> getAllUsers() {
         return ResponseEntity.ok(authService.getAllUsers());
+    }
+
+    /**
+     * Edita estado, plan, fecha de expiración, nombre y WhatsApp de una cuenta.
+     */
+    @PutMapping("/users/{id}")
+    public ResponseEntity<AdminUserResponse> updateUser(
+            @PathVariable Long id,
+            @RequestBody AdminUserUpdateRequest request) {
+        return ResponseEntity.ok(authService.updateUser(id, request));
     }
 
     /**
      * Banea a un usuario (status BANNED). Solo accesible para ADMIN.
      */
     @DeleteMapping("/users/{id}")
-    public ResponseEntity<AuthResponse> banUser(@PathVariable Long id) {
+    public ResponseEntity<AdminUserResponse> banUser(@PathVariable Long id) {
         return ResponseEntity.ok(authService.banUser(id));
     }
 
@@ -72,12 +84,12 @@ public class AdminController {
     }
 
     /**
-     * Aprueba a un usuario PENDING: cambia su status a PENDING_ACTIVATION,
-     * genera un token UUID de 24h y le envia el correo de activacion.
-     * Solo accesible para ADMIN (ver SecurityConfig).
+     * Aprueba una cuenta PENDING: genera contraseña temporal, activa la cuenta,
+     * calcula la fecha de expiración y devuelve la clave para mostrarla en el
+     * panel. Solo accesible para ADMIN (ver SecurityConfig).
      */
     @PutMapping("/approve/{userId}")
-    public ResponseEntity<AuthResponse> approveUser(@PathVariable Long userId) {
+    public ResponseEntity<ApproveUserResponse> approveUser(@PathVariable Long userId) {
         return ResponseEntity.ok(authService.approveUser(userId));
     }
 
@@ -92,6 +104,11 @@ public class AdminController {
     public ResponseEntity<Map<String, Object>> importVideos(
             @RequestParam(defaultValue = "false") boolean dryRun) {
         Map<String, Object> result = videoCatalogImportService.importCatalog(dryRun);
+        if (!dryRun) {
+            // El catalogo de tendencias solo sirve titulos con video_url; tras
+            // importar hay que descartar la cache para reflejar los nuevos.
+            trendingService.invalidateCache();
+        }
         return ResponseEntity.ok(result);
     }
 

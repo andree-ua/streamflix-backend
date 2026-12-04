@@ -1,10 +1,14 @@
 package com.streamflix.backend.service;
 
+import com.streamflix.backend.dto.AdminUserResponse;
+import com.streamflix.backend.dto.AdminUserUpdateRequest;
+import com.streamflix.backend.dto.ApproveUserResponse;
 import com.streamflix.backend.dto.AuthResponse;
 import com.streamflix.backend.dto.LoginRequest;
 import com.streamflix.backend.dto.LoginResult;
 import com.streamflix.backend.dto.RegisterRequest;
 import com.streamflix.backend.model.ActivationToken;
+import com.streamflix.backend.model.Plan;
 import com.streamflix.backend.model.RefreshToken;
 import com.streamflix.backend.model.Role;
 import com.streamflix.backend.model.Status;
@@ -14,20 +18,26 @@ import com.streamflix.backend.repository.RefreshTokenRepository;
 import com.streamflix.backend.repository.UserRepository;
 import com.streamflix.backend.security.JwtService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Sort;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.data.domain.Sort;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 @Service
 public class AuthService {
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String TEMP_PASSWORD_ALPHABET =
+        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 
     @Autowired
     private UserRepository userRepository;
@@ -50,24 +60,40 @@ public class AuthService {
     @Autowired
     private MailService mailService;
 
+    @Autowired
+    private PlanService planService;
+
+    @Autowired
+    private ProfileService profileService;
+
     /**
-     * Registro en waitlist: sin contrasena todavia (passwordHash null) y
-     * status PENDING. El login rechazara esta cuenta hasta que complete el
-     * flujo de setup-password de la Fase 2C.
+     * Registro en waitlist con voucher de Yape/Plin.
+     * La cuenta queda PENDING hasta la aprobación del Admin.
      */
     @Transactional
     public AuthResponse register(RegisterRequest request) {
-        if (userRepository.existsByEmail(request.getEmail())) {
-            throw new IllegalArgumentException("El email ya está registrado: " + request.getEmail());
+        String email = normalizeEmail(request.getEmail());
+        if (userRepository.existsByEmail(email)) {
+            throw new IllegalArgumentException("El email ya está registrado: " + email);
         }
 
+        if (request.getVoucherUrl() != null && request.getVoucherUrl().length() > 4_000_000) {
+            throw new IllegalArgumentException("El voucher es demasiado grande (máximo ~3 MB)");
+        }
+
+        Plan plan = planService.resolvePlan(request.getPlanId(), request.getPlan());
+
         User user = User.builder()
-            .name(request.getName())
-            .email(request.getEmail())
-            .plan(request.getPlan())
+            .name(request.getName() == null ? null : request.getName().trim())
+            .email(email)
+            .phoneNumber(request.getPhoneNumber() == null ? null : request.getPhoneNumber().trim())
+            .plan(plan)
+            .paymentMethod(normalizePaymentMethod(request.getPaymentMethod()))
+            .voucherUrl(request.getVoucherUrl())
             .passwordHash(null)
             .role(Role.CLIENTE)
             .status(Status.PENDING)
+            .requiresPasswordChange(true)
             .build();
 
         user = userRepository.save(user);
@@ -75,23 +101,24 @@ public class AuthService {
     }
 
     /**
-     * Login: valida credenciales con AuthenticationManager (que a su vez
-     * rechaza PENDING/BANNED via UserDetailsServiceImpl), genera access y
+     * Login: valida credenciales con AuthenticationManager (que rechaza
+     * PENDING/EXPIRED/BANNED via UserDetailsServiceImpl), genera access y
      * refresh token, y persiste el refresh en la tabla refresh_tokens.
      */
     @Transactional
     public LoginResult login(LoginRequest request) {
+        String email = normalizeEmail(request.getEmail());
+
         authenticationManager.authenticate(
-            new UsernamePasswordAuthenticationToken(request.getEmail(), request.getPassword())
+            new UsernamePasswordAuthenticationToken(email, request.getPassword())
         );
 
-        User user = userRepository.findByEmail(request.getEmail())
-            .orElseThrow(() -> new IllegalStateException("Usuario no encontrado: " + request.getEmail()));
+        User user = userRepository.findByEmail(email)
+            .orElseThrow(() -> new IllegalStateException("Usuario no encontrado: " + email));
 
         String accessToken = jwtService.generateAccessToken(user.getEmail());
         String refreshToken = jwtService.generateRefreshToken(user.getEmail());
 
-        // Limpieza oportunista de tokens caducados.
         refreshTokenRepository.deleteByExpiryDateBefore(LocalDateTime.now());
 
         RefreshToken storedRefreshToken = RefreshToken.builder()
@@ -104,7 +131,6 @@ public class AuthService {
         return new LoginResult(accessToken, refreshToken, toResponse(user));
     }
 
-    /** Revoca el refresh token en BD. Las cookies las limpia el controlador. */
     @Transactional
     public void logout(String refreshToken) {
         if (refreshToken != null && !refreshToken.isBlank()) {
@@ -112,84 +138,144 @@ public class AuthService {
         }
     }
 
-    /**
-     * Perfil publico del usuario autenticado (usado por GET /api/auth/me).
-     */
     @Transactional(readOnly = true)
     public AuthResponse getUserByEmail(String email) {
-        User user = userRepository.findByEmail(email)
-            .orElseThrow(() -> new IllegalArgumentException("Usuario no encontrado: " + email));
+        User user = findByEmail(email);
         return toResponse(user);
     }
 
-    /**
-     * Listado completo de usuarios para el panel de administracion.
-     * Devuelve solo datos publicos (sin passwordHash ni tokens).
-     */
+    /** Listado completo de cuentas para el AdminDashboard. */
     @Transactional(readOnly = true)
-    public List<AuthResponse> getAllUsers() {
+    public List<AdminUserResponse> getAllUsers() {
         return userRepository.findAll(Sort.by(Sort.Direction.ASC, "id"))
             .stream()
-            .map(this::toResponse)
+            .map(this::toAdminResponse)
             .toList();
     }
 
-    /**
-     * Banea a un usuario (soft delete de acceso: status BANNED).
-     * Los administradores no pueden banearse entre si desde este endpoint.
-     */
     @Transactional
-    public AuthResponse banUser(Long userId) {
-        User user = userRepository.findById(userId)
-            .orElseThrow(() -> new IllegalArgumentException("Usuario no encontrado: " + userId));
-
+    public AdminUserResponse banUser(Long userId) {
+        User user = findById(userId);
         if (user.getRole() == Role.ADMIN) {
             throw new IllegalArgumentException("No se puede banear a un administrador");
         }
-
         user.setStatus(Status.BANNED);
-        return toResponse(userRepository.save(user));
+        return toAdminResponse(userRepository.save(user));
     }
 
     /**
-     * Flujo de aprobacion (solo ADMIN): PENDING -> PENDING_ACTIVATION.
-     * Genera un UUID de activacion (24h), lo persiste y envia el correo.
-     * Si el usuario ya tenia un token, se reemplaza por uno nuevo.
+     * Aprobación (solo ADMIN):
+     *  - Genera una contraseña temporal (BCrypt en BD).
+     *  - Activa la cuenta y marca requiresPasswordChange = true.
+     *  - Calcula expirationDate = ahora + durationInDays del plan.
+     *  - Crea el perfil principal si la cuenta aún no tiene perfiles.
+     *  - Devuelve la contraseña temporal en claro UNA sola vez.
      */
     @Transactional
-    public AuthResponse approveUser(Long userId) {
-        User user = userRepository.findById(userId)
-            .orElseThrow(() -> new IllegalArgumentException("Usuario no encontrado: " + userId));
+    public ApproveUserResponse approveUser(Long userId) {
+        User user = findById(userId);
 
-        if (user.getStatus() == Status.ACTIVE) {
-            throw new IllegalArgumentException("El usuario ya está activo: " + user.getEmail());
-        }
         if (user.getStatus() == Status.BANNED) {
             throw new IllegalArgumentException("El usuario está baneado: " + user.getEmail());
         }
 
-        UUID token = UUID.randomUUID();
-        LocalDateTime expiryDate = LocalDateTime.now().plusHours(24);
+        Plan plan = user.getPlan() != null ? user.getPlan() : planService.findDefaultPlan();
+        int days = plan.getDurationInDays() != null ? plan.getDurationInDays() : 30;
+        String temporaryPassword = generateTemporaryPassword();
 
-        ActivationToken activationToken = activationTokenRepository.findByUser(user)
-            .orElseGet(() -> ActivationToken.builder().user(user).build());
-        activationToken.setToken(token);
-        activationToken.setExpiryDate(expiryDate);
-        activationToken.setUsed(false);
+        user.setPlan(plan);
+        user.setPasswordHash(passwordEncoder.encode(temporaryPassword));
+        user.setStatus(Status.ACTIVE);
+        user.setRequiresPasswordChange(true);
+        user.setExpirationDate(LocalDateTime.now().plusDays(days));
+        user = userRepository.save(user);
 
-        user.setStatus(Status.PENDING_ACTIVATION);
-        userRepository.save(user);
-        activationTokenRepository.save(activationToken);
+        // Relación 1 -> N: toda cuenta aprobada arranca con su perfil principal.
+        profileService.ensureDefaultProfile(user);
 
-        mailService.sendActivationEmail(user.getEmail(), user.getName(), token.toString());
+        // Si venía del flujo antiguo de activación, invalidamos el enlace.
+        activationTokenRepository.findByUser(user).ifPresent(token -> {
+            token.setUsed(true);
+            activationTokenRepository.save(token);
+        });
 
-        return toResponse(user);
+        // El correo es best-effort: el Admin ya tiene la clave en pantalla.
+        try {
+            mailService.sendTemporaryPasswordEmail(
+                user.getEmail(), user.getName(), temporaryPassword, user.getExpirationDate());
+        } catch (Exception ignored) {
+            // No bloqueamos la aprobación si Resend falla.
+        }
+
+        return ApproveUserResponse.builder()
+            .user(toAdminResponse(user))
+            .temporaryPassword(temporaryPassword)
+            .message("Cuenta aprobada. Entrega la clave temporal al cliente; deberá cambiarla al entrar.")
+            .build();
     }
 
     /**
-     * Flujo de setup-password: valida el UUID (no usado, no expirado),
-     * encripta la contrasena con BCrypt, activa al usuario y marca el token
-     * como usado.
+     * Cambio de contraseña autenticado. Es obligatorio cuando
+     * requiresPasswordChange = true antes de llegar al selector de perfiles.
+     */
+    @Transactional
+    public AuthResponse changePassword(String email, String currentPassword, String newPassword) {
+        User user = findByEmail(email);
+
+        if (user.getPasswordHash() == null
+                || !passwordEncoder.matches(currentPassword, user.getPasswordHash())) {
+            throw new IllegalArgumentException("La contraseña actual no es correcta");
+        }
+        if (newPassword == null || newPassword.length() < 8 || newPassword.length() > 72) {
+            throw new IllegalArgumentException("La nueva contraseña debe tener entre 8 y 72 caracteres");
+        }
+
+        user.setPasswordHash(passwordEncoder.encode(newPassword));
+        user.setRequiresPasswordChange(false);
+        return toResponse(userRepository.save(user));
+    }
+
+    /**
+     * Edición administrativa de estado, plan y fecha de expiración.
+     */
+    @Transactional
+    public AdminUserResponse updateUser(Long userId, AdminUserUpdateRequest request) {
+        User user = findById(userId);
+
+        if (request.getName() != null && !request.getName().isBlank()) {
+            user.setName(request.getName().trim());
+        }
+        if (request.getPhoneNumber() != null) {
+            user.setPhoneNumber(request.getPhoneNumber().trim());
+        }
+        if (request.getPlanId() != null) {
+            user.setPlan(planService.findPlan(request.getPlanId()));
+        }
+        if (request.getStatus() != null) {
+            if (request.getStatus() == Status.ACTIVE && user.getPasswordHash() == null) {
+                throw new IllegalArgumentException(
+                    "La cuenta no tiene contraseña. Usa «Aprobar» para generar una clave temporal.");
+            }
+            user.setStatus(request.getStatus());
+        }
+        if (request.getExpirationDate() != null) {
+            user.setExpirationDate(request.getExpirationDate());
+        }
+
+        // Al reactivar sin fecha, se calcula una membresía completa desde hoy.
+        if (user.getStatus() == Status.ACTIVE && user.getExpirationDate() == null) {
+            Plan plan = user.getPlan() != null ? user.getPlan() : planService.findDefaultPlan();
+            int days = plan.getDurationInDays() != null ? plan.getDurationInDays() : 30;
+            user.setExpirationDate(LocalDateTime.now().plusDays(days));
+            user.setPlan(plan);
+        }
+
+        return toAdminResponse(userRepository.save(user));
+    }
+
+    /**
+     * Flujo legado de setup-password (enlace de correo). Se conserva para no
+     * romper enlaces ya enviados; también deja la membresía calculada.
      */
     @Transactional
     public void setupPassword(String token, String newPassword) {
@@ -215,22 +301,92 @@ public class AuthService {
             throw new IllegalArgumentException("El usuario está baneado");
         }
 
+        Plan plan = user.getPlan() != null ? user.getPlan() : planService.findDefaultPlan();
+        int days = plan.getDurationInDays() != null ? plan.getDurationInDays() : 30;
+
         user.setPasswordHash(passwordEncoder.encode(newPassword));
         user.setStatus(Status.ACTIVE);
+        user.setRequiresPasswordChange(false);
+        user.setPlan(plan);
+        user.setExpirationDate(LocalDateTime.now().plusDays(days));
         userRepository.save(user);
+
+        profileService.ensureDefaultProfile(user);
 
         activationToken.setUsed(true);
         activationTokenRepository.save(activationToken);
     }
 
-    private AuthResponse toResponse(User user) {
+    @Transactional(readOnly = true)
+    public User findByEmail(String email) {
+        return userRepository.findByEmail(normalizeEmail(email))
+            .orElseThrow(() -> new IllegalArgumentException("Usuario no encontrado: " + email));
+    }
+
+    private User findById(Long userId) {
+        return userRepository.findById(userId)
+            .orElseThrow(() -> new IllegalArgumentException("Usuario no encontrado: " + userId));
+    }
+
+    /** Contraseña temporal legible: Lum- + 6 aleatorios + 1 dígito. */
+    private static String generateTemporaryPassword() {
+        StringBuilder builder = new StringBuilder("Lum-");
+        for (int i = 0; i < 6; i++) {
+            builder.append(TEMP_PASSWORD_ALPHABET.charAt(RANDOM.nextInt(TEMP_PASSWORD_ALPHABET.length())));
+        }
+        builder.append(RANDOM.nextInt(10));
+        return builder.toString();
+    }
+
+    private static String normalizeEmail(String email) {
+        return email == null ? null : email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String normalizePaymentMethod(String paymentMethod) {
+        if (paymentMethod == null || paymentMethod.isBlank()) {
+            return null;
+        }
+        String value = paymentMethod.trim().toUpperCase(Locale.ROOT);
+        return switch (value) {
+            case "YAPE", "PLIN" -> value;
+            default -> null;
+        };
+    }
+
+    public AuthResponse toResponse(User user) {
+        Plan plan = user.getPlan();
         return AuthResponse.builder()
             .id(user.getId())
             .name(user.getName())
             .email(user.getEmail())
-            .plan(user.getPlan())
+            .phoneNumber(user.getPhoneNumber())
+            .planId(plan == null ? null : plan.getId())
+            .plan(plan == null ? null : plan.getName())
+            .maxProfiles(plan == null ? null : plan.getMaxProfiles())
             .role(user.getRole().name())
             .status(user.getStatus().name())
+            .requiresPasswordChange(Boolean.TRUE.equals(user.getRequiresPasswordChange()))
+            .expirationDate(user.getExpirationDate())
+            .build();
+    }
+
+    public AdminUserResponse toAdminResponse(User user) {
+        Plan plan = user.getPlan();
+        return AdminUserResponse.builder()
+            .id(user.getId())
+            .name(user.getName())
+            .email(user.getEmail())
+            .phoneNumber(user.getPhoneNumber())
+            .planId(plan == null ? null : plan.getId())
+            .plan(plan == null ? null : plan.getName())
+            .maxProfiles(plan == null ? null : plan.getMaxProfiles())
+            .role(user.getRole().name())
+            .status(user.getStatus().name())
+            .requiresPasswordChange(Boolean.TRUE.equals(user.getRequiresPasswordChange()))
+            .expirationDate(user.getExpirationDate())
+            .paymentMethod(user.getPaymentMethod())
+            .voucherUrl(user.getVoucherUrl())
+            .createdAt(user.getCreatedAt())
             .build();
     }
 }

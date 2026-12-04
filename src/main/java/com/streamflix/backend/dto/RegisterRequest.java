@@ -6,8 +6,10 @@ import jakarta.validation.constraints.Size;
 import lombok.Data;
 
 /**
- * Registro en waitlist (Fase 2B): solo name, email y plan.
- * No se acepta contrasena; el setup-password llega en la Fase 2C.
+ * Registro / solicitud de suscripción.
+ *
+ * El usuario deja sus datos y el voucher de Yape/Plin. La cuenta queda en
+ * PENDING hasta que un Admin la apruebe y le entregue una contraseña temporal.
  */
 @Data
 public class RegisterRequest {
@@ -21,6 +23,20 @@ public class RegisterRequest {
     @Size(max = 150)
     private String email;
 
+    /** WhatsApp del cliente (se muestra al Admin en Pagos pendientes). */
+    @Size(max = 30)
+    private String phoneNumber;
+
+    @Size(max = 20)
+    private String paymentMethod;
+
+    /** Voucher codificado como data URL (image/*). */
+    private String voucherUrl;
+
+    /** Plan elegido por id (nuevo contrato). */
+    private Long planId;
+
+    /** Compatibilidad con el contrato anterior por código (BASIC/STANDARD/PREMIUM). */
     @Size(max = 50)
     private String plan;
 }

@@ -75,6 +75,8 @@ public class SecurityConfig {
                     "/api/auth/logout",
                     "/api/auth/setup-password").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/movies/**").permitAll()
+                // Catálogo de planes editable: la landing y el registro lo leen.
+                .requestMatchers(HttpMethod.GET, "/api/plans/**").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")
                 .requestMatchers("/api/**").hasAnyRole("CLIENTE", "ADMIN")
                 .anyRequest().permitAll()

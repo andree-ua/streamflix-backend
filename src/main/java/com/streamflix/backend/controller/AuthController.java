@@ -1,6 +1,7 @@
 package com.streamflix.backend.controller;
 
 import com.streamflix.backend.dto.AuthResponse;
+import com.streamflix.backend.dto.ChangePasswordRequest;
 import com.streamflix.backend.dto.LoginRequest;
 import com.streamflix.backend.dto.LoginResult;
 import com.streamflix.backend.dto.RegisterRequest;
@@ -64,9 +65,11 @@ public class AuthController {
 
         ResponseCookie clearedAccess = authCookieService.clearAccessTokenCookie();
         ResponseCookie clearedRefresh = authCookieService.clearRefreshTokenCookie();
+        ResponseCookie clearedProfile = authCookieService.clearProfileTokenCookie();
 
         return ResponseEntity.ok()
-            .header(HttpHeaders.SET_COOKIE, clearedAccess.toString(), clearedRefresh.toString())
+            .header(HttpHeaders.SET_COOKIE,
+                clearedAccess.toString(), clearedRefresh.toString(), clearedProfile.toString())
             .body(Map.of("message", "Sesión cerrada"));
     }
 
@@ -97,6 +100,19 @@ public class AuthController {
         }
 
         return ResponseEntity.ok(authService.getUserByEmail(authentication.getName()));
+    }
+
+    /**
+     * Cambio de contraseña autenticado. Obligatorio si requiresPasswordChange.
+     */
+    @PostMapping("/change-password")
+    public ResponseEntity<AuthResponse> changePassword(
+            @Valid @RequestBody ChangePasswordRequest request,
+            org.springframework.security.core.Authentication authentication) {
+
+        AuthResponse response = authService.changePassword(
+            authentication.getName(), request.getCurrentPassword(), request.getNewPassword());
+        return ResponseEntity.ok(response);
     }
 
     @GetMapping("/health")

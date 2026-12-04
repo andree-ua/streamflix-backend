@@ -10,6 +10,8 @@ import java.util.Optional;
 
 @Repository
 public interface WatchHistoryRepository extends JpaRepository<WatchHistory, Long> {
-    Optional<WatchHistory> findByUserIdAndMovieId(Long userId, Long movieId);
-    Page<WatchHistory> findByUserIdOrderByLastWatchedAtDesc(Long userId, Pageable pageable);
+
+    Optional<WatchHistory> findByProfileIdAndMovieId(Long profileId, Long movieId);
+
+    Page<WatchHistory> findByProfileIdOrderByLastWatchedAtDesc(Long profileId, Pageable pageable);
 }

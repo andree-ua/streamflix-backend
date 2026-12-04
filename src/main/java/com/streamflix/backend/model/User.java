@@ -45,9 +45,40 @@ public class User {
     @Column(nullable = false, length = 100)
     private String name;
 
-    @Size(max = 50)
-    @Column(length = 50)
-    private String plan;
+    /** Plan contratado (relación con la tabla editable por el Admin). */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "plan_id")
+    private Plan plan;
+
+    @Size(max = 30)
+    @Column(name = "phone_number", length = 30)
+    private String phoneNumber;
+
+    /** Fecha y hora en que vence la membresía actual. */
+    @Column(name = "expiration_date")
+    private LocalDateTime expirationDate;
+
+    /**
+     * true cuando el Admin aprobó la cuenta con una contraseña temporal.
+     * El frontend obliga a cambiarla antes de entrar al selector de perfiles.
+     */
+    @Column(name = "requires_password_change", nullable = false,
+        columnDefinition = "boolean default false")
+    @Builder.Default
+    private Boolean requiresPasswordChange = false;
+
+    /** Método de pago declarado en el registro: YAPE o PLIN. */
+    @Size(max = 20)
+    @Column(name = "payment_method", length = 20)
+    private String paymentMethod;
+
+    /**
+     * Voucher de pago (imagen Yape/Plin) codificado como data URL.
+     * Se guarda en LONGTEXT para no depender del disco efímero de Render.
+     */
+    @Lob
+    @Column(name = "voucher_url", columnDefinition = "LONGTEXT")
+    private String voucherUrl;
 
     @NotNull
     @Enumerated(EnumType.STRING)

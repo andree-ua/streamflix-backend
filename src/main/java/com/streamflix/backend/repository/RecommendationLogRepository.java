@@ -8,6 +8,8 @@ import org.springframework.stereotype.Repository;
 
 @Repository
 public interface RecommendationLogRepository extends JpaRepository<RecommendationLog, Long> {
-    Page<RecommendationLog> findByUserIdOrderByCreatedAtDesc(Long userId, Pageable pageable);
-    Page<RecommendationLog> findByUserIdOrderByScoreDesc(Long userId, Pageable pageable);
+
+    Page<RecommendationLog> findByProfileIdOrderByCreatedAtDesc(Long profileId, Pageable pageable);
+
+    Page<RecommendationLog> findByProfileIdOrderByScoreDesc(Long profileId, Pageable pageable);
 }

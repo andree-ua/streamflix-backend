@@ -27,13 +27,14 @@ public class MovieController {
     private TrendingService trendingService;
 
     /**
-     * Películas más taquilleras de TMDB (2024/2025) + títulos destacados.
-     * Incluye tmdbId, posterPath y backdropPath listos para el reproductor.
+     * Tendencias globales: SOLO películas que ya existen en nuestra BD y que
+     * tienen video_url válida (las 90 descargadas). Nunca se devuelven fichas
+     * que existan únicamente en TMDB.
      */
     @GetMapping("/trending")
     public ResponseEntity<List<MovieDto>> getTrending(
             @RequestParam(defaultValue = "24") int limit) {
-        int safeLimit = Math.max(1, Math.min(limit, 40));
+        int safeLimit = Math.max(1, Math.min(limit, 100));
         return ResponseEntity.ok(trendingService.getTrending(safeLimit));
     }
 
