@@ -31,9 +31,11 @@ import java.util.stream.Collectors;
 /**
  * Seguridad Fase 2B: JWT en cookies HttpOnly + Spring Security 6.
  *
- * Publico:  POST /api/auth/register, POST /api/auth/login, POST /api/auth/logout
- *           GET  /api/movies/**
+ * Publico:  POST /api/auth/register, POST /api/auth/login, POST /api/auth/logout,
+ *           GET  /api/auth/health, GET /api/movies/**
  * Privado:  el resto de /api/** (CLIENTE o ADMIN). /api/admin/** exige ADMIN.
+ *           Las escrituras sobre /api/movies/** (ej. PUT /{id}/video) siguen
+ *           requiriendo autenticacion.
  *
  * No se usa WebSecurityConfigurerAdapter (deprecado desde Spring Security 5.7).
  */
@@ -69,12 +71,19 @@ public class SecurityConfig {
                 session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+                // Health check publico para el cron-job externo (sin token).
+                // Sin metodo explicito para aceptar tambien HEAD de monitores.
+                .requestMatchers("/api/auth/health").permitAll()
                 .requestMatchers(HttpMethod.POST,
                     "/api/auth/register",
                     "/api/auth/login",
                     "/api/auth/logout",
                     "/api/auth/setup-password").permitAll()
+                // Catalogo publico (solo lectura).
                 .requestMatchers(HttpMethod.GET, "/api/movies/**").permitAll()
+                // Escrituras de peliculas protegidas: PUT /api/movies/{id}/video
+                // no debe quedar publico al abrir el catalogo.
+                .requestMatchers("/api/movies/**").hasAnyRole("CLIENTE", "ADMIN")
                 // Catálogo de planes editable: la landing y el registro lo leen.
                 .requestMatchers(HttpMethod.GET, "/api/plans/**").permitAll()
                 .requestMatchers("/api/admin/**").hasRole("ADMIN")

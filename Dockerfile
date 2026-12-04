@@ -31,10 +31,12 @@ RUN chown -R spring:spring /app
 USER spring:spring
 
 # Render inyecta PORT en runtime; el default es solo para local/Docker.
-ENV PORT=8080 \
-    JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:InitialRAMPercentage=50.0 -Djava.security.egd=file:/dev/./urandom"
+ENV PORT=8080
 
 EXPOSE 8080
 
-# sh -c permite expandir JAVA_OPTS y respetar ${PORT} via Spring Boot.
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
+# Render Free = 512 MB / 0.1 CPU.
+#   - MaxRAMPercentage=60.0 -> la JVM usa como maximo ~300 MB y deja el
+#     resto al sistema operativo (evita OOM kills del contenedor).
+#   - UseSerialGC -> GC mas eficiente con 1 solo nucleo y poca memoria.
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60.0", "-XX:+UseSerialGC", "-jar", "app.jar"]
