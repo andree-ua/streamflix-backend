@@ -32,4 +32,20 @@ public class MovieDto {
     private Boolean isHidden;
 
     private List<String> genres;
+
+    /**
+     * Fuerza HTTPS en las URLs de video (Bunny.net) para evitar Mixed Content
+     * cuando el frontend se sirve por HTTPS. Se normaliza en la respuesta para
+     * cubrir también filas antiguas guardadas con http://.
+     */
+    public String getVideoUrl() {
+        if (videoUrl == null) {
+            return null;
+        }
+        String trimmed = videoUrl.trim();
+        if (trimmed.regionMatches(true, 0, "http://", 0, 7)) {
+            return "https://" + trimmed.substring(7);
+        }
+        return trimmed;
+    }
 }

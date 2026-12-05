@@ -74,6 +74,10 @@ public class MovieService {
                 .orElseThrow(() -> new RuntimeException("Pelicula no encontrada con ID: " + id));
 
         String normalized = videoUrl == null ? null : videoUrl.trim();
+        // Evita guardar nuevas URLs con Mixed Content (http:// en páginas https).
+        if (normalized != null && normalized.regionMatches(true, 0, "http://", 0, 7)) {
+            normalized = "https://" + normalized.substring(7);
+        }
         movie.setVideoUrl(normalized == null || normalized.isEmpty() ? null : normalized);
 
         return mapToDto(movieRepository.save(movie));
