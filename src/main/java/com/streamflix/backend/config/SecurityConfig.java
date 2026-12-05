@@ -81,6 +81,9 @@ public class SecurityConfig {
                     "/api/auth/setup-password").permitAll()
                 // Catalogo publico (solo lectura).
                 .requestMatchers(HttpMethod.GET, "/api/movies/**").permitAll()
+                // Rating / "Me gusta": solo cuentas autenticadas.
+                .requestMatchers(HttpMethod.POST, "/api/movies/*/rate")
+                    .hasAnyRole("CLIENTE", "ADMIN")
                 // Seguridad critica: solo un ADMIN puede cambiar la URL del
                 // video. Un CLIENTE autenticado no debe poder alterar el catalogo.
                 .requestMatchers(HttpMethod.PUT, "/api/movies/*/video").hasRole("ADMIN")
