@@ -134,9 +134,13 @@ public class AdminController {
     }
 
     /**
-     * Endpoint para ejecutar el seeding de datos CSV de forma controlada y segura.
-     * @param maxMovies Límite opcional de películas a procesar (0 = todas las del CSV, por defecto 5000 para rapidez)
-     * @param maxRatings Límite opcional de ratings a procesar (0 = todos los del CSV, por defecto 20000)
+     * Endpoint para ejecutar el seeding de datos de demostración de forma
+     * controlada y segura. Si los CSV no existen en el contenedor (Render),
+     * genera usuarios, ratings e historial directamente en Java sobre las
+     * películas ya presentes en la base de datos.
+     *
+     * @param maxMovies Límite opcional de películas a procesar (0 = todas las del CSV, por defecto 5000)
+     * @param maxRatings Límite opcional de ratings a procesar (0 = sin límite, por defecto 20000)
      */
     @PostMapping("/seed")
     public ResponseEntity<Map<String, Object>> seedData(

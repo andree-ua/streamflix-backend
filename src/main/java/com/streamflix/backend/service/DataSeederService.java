@@ -4,12 +4,17 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.streamflix.backend.model.Genre;
 import com.streamflix.backend.model.Movie;
+import com.streamflix.backend.model.Profile;
 import com.streamflix.backend.model.Rating;
+import com.streamflix.backend.model.Role;
+import com.streamflix.backend.model.Status;
 import com.streamflix.backend.model.User;
+import com.streamflix.backend.model.WatchHistory;
 import com.streamflix.backend.repository.GenreRepository;
 import com.streamflix.backend.repository.MovieRepository;
 import com.streamflix.backend.repository.RatingRepository;
 import com.streamflix.backend.repository.UserRepository;
+import com.streamflix.backend.repository.WatchHistoryRepository;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
@@ -17,6 +22,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -31,8 +37,10 @@ import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.stream.Collectors;
 
 @Service
 public class DataSeederService {
@@ -50,6 +58,12 @@ public class DataSeederService {
 
     @Autowired
     private RatingRepository ratingRepository;
+
+    @Autowired
+    private WatchHistoryRepository watchHistoryRepository;
+
+    @Autowired
+    private ProfileService profileService;
 
     @Autowired
     private PasswordEncoder passwordEncoder;
@@ -80,24 +94,47 @@ public class DataSeederService {
         if (moviesFile.exists()) {
             moviesSeeded = seedMovies(moviesFile, maxMovies);
         } else {
-            log.warn("Archivo no encontrado: {}", moviesFile.getAbsolutePath());
+            log.warn("Archivo no encontrado: {}. Se usaran las peliculas ya existentes en la BD.",
+                    moviesFile.getAbsolutePath());
         }
 
         int ratingsSeeded = 0;
-        if (ratingsFile.exists()) {
+        int usersSeeded = 0;
+        int watchHistorySeeded = 0;
+        String mode = "CSV";
+
+        // En Render el contenedor no incluye /data. Si no hay CSV de ratings,
+        // generamos usuarios, calificaciones e historial directamente en Java
+        // sobre las peliculas que ya existen en la base de datos.
+        if (ratingsFile.exists() && ratingsFile.length() > 0) {
             // Via proxy: el @Transactional de seedRatings debe aplicarse aunque
             // la invocación venga de otro método de esta misma clase.
             ratingsSeeded = self.seedRatings(ratingsFile, linksFile, maxRatings);
         } else {
-            log.warn("Archivo no encontrado: {}", ratingsFile.getAbsolutePath());
+            log.warn("CSV de ratings no disponible ({}). Activando seed ficticio en Java.",
+                    ratingsFile.getAbsolutePath());
+            mode = "FAKE_JAVA";
+            Map<String, Object> fakeStats = self.seedFakeData(maxRatings);
+            usersSeeded = toInt(fakeStats.get("usersCreated"));
+            ratingsSeeded = toInt(fakeStats.get("ratingsCreated"));
+            watchHistorySeeded = toInt(fakeStats.get("watchHistoryCreated"));
+            result.put("moviesAvailable", fakeStats.get("moviesAvailable"));
+            result.put("usersAvailable", fakeStats.get("usersAvailable"));
         }
 
         long elapsed = System.currentTimeMillis() - start;
         result.put("status", "SUCCESS");
+        result.put("mode", mode);
         result.put("moviesSeeded", moviesSeeded);
+        result.put("usersSeeded", usersSeeded);
         result.put("ratingsSeeded", ratingsSeeded);
+        result.put("watchHistorySeeded", watchHistorySeeded);
         result.put("elapsedSeconds", elapsed / 1000.0);
         return result;
+    }
+
+    private static int toInt(Object value) {
+        return value instanceof Number number ? number.intValue() : 0;
     }
 
     private File resolveDataFile(String filename) {
@@ -271,6 +308,204 @@ public class DataSeederService {
         }
 
         return count;
+    }
+
+    /**
+     * Datos de demostración generados en Java, sin depender de CSV ni del
+     * sistema de archivos del contenedor. Usa las películas que ya existen en
+     * producción y alimenta:
+     *  - 5 cuentas CLIENTE activas (clave: 12345678)
+     *  - ratings sobre todo el catálogo, con un núcleo común para que el
+     *    filtrado colaborativo tenga usuarios similares
+     *  - un perfil por cuenta y 8 registros de WatchHistory por perfil
+     *
+     * Es idempotente: si se vuelve a ejecutar, reutiliza usuarios/ratings y
+     * solo completa lo que falte.
+     */
+    @Transactional
+    public Map<String, Object> seedFakeData(int maxRatings) {
+        Map<String, Object> stats = new LinkedHashMap<>();
+        List<Movie> movies = movieRepository.findAllWithValidVideoForAdmin();
+        stats.put("moviesAvailable", movies.size());
+
+        if (movies.isEmpty()) {
+            log.warn("No hay peliculas con video en la BD; no se pueden generar ratings ficticios.");
+            stats.put("usersCreated", 0);
+            stats.put("usersAvailable", 0);
+            stats.put("ratingsCreated", 0);
+            stats.put("watchHistoryCreated", 0);
+            return stats;
+        }
+
+        List<FakeUser> definitions = List.of(
+                new FakeUser("demo1@streamflix.com", "Demo Ana", "912345671", 26),
+                new FakeUser("demo2@streamflix.com", "Demo Bruno", "912345672", 31),
+                new FakeUser("demo3@streamflix.com", "Demo Carla", "912345673", 24),
+                new FakeUser("demo4@streamflix.com", "Demo Diego", "912345674", 38),
+                new FakeUser("demo5@streamflix.com", "Demo Elena", "912345675", 29)
+        );
+
+        // Un solo hash BCrypt para las 5 cuentas demo = clave "12345678".
+        String defaultPassHash = passwordEncoder.encode("12345678");
+        Random random = new Random(20261204L);
+        int ratingBudget = maxRatings > 0 ? maxRatings : Integer.MAX_VALUE;
+        int usersCreated = 0;
+
+        List<User> demoUsers = new ArrayList<>();
+        for (FakeUser definition : definitions) {
+            User user = userRepository.findByEmail(definition.email()).orElse(null);
+            if (user == null) {
+                user = User.builder()
+                        .name(definition.name())
+                        .email(definition.email())
+                        .phoneNumber(definition.phone())
+                        .passwordHash(defaultPassHash)
+                        .role(Role.CLIENTE)
+                        .status(Status.ACTIVE)
+                        .requiresPasswordChange(false)
+                        .age(definition.age())
+                        .paymentMethod("YAPE")
+                        .expirationDate(LocalDateTime.now().plusDays(365))
+                        .build();
+                user = userRepository.save(user);
+                usersCreated++;
+            }
+            demoUsers.add(user);
+        }
+
+        // Ratings ya existentes por usuario, para no violar la clave única.
+        Map<Long, Set<Long>> ratedMovieIdsByUser = new LinkedHashMap<>();
+        for (User user : demoUsers) {
+            Set<Long> rated = ratingRepository
+                    .findByUserId(user.getId(), PageRequest.of(0, 5000))
+                    .getContent().stream()
+                    .map(r -> r.getMovie().getId())
+                    .collect(Collectors.toSet());
+            ratedMovieIdsByUser.put(user.getId(), rated);
+        }
+
+        List<Rating> pendingRatings = new ArrayList<>();
+        int ratingsCreated = 0;
+
+        // Núcleo común: todos los usuarios califican las mismas películas para
+        // que la similitud del coseno tenga intersección suficiente.
+        int commonCore = Math.min(15, movies.size());
+        for (int i = 0; i < commonCore && ratingsCreated < ratingBudget; i++) {
+            for (User user : demoUsers) {
+                if (ratingsCreated >= ratingBudget) break;
+                if (addFakeRating(user, movies.get(i), random,
+                        ratedMovieIdsByUser, pendingRatings)) {
+                    ratingsCreated++;
+                }
+            }
+        }
+
+        // Cobertura del resto del catálogo: cada película recibe al menos un
+        // rating (round-robin), sin que un usuario las califique todas.
+        for (int i = commonCore; i < movies.size() && ratingsCreated < ratingBudget; i++) {
+            User user = demoUsers.get(i % demoUsers.size());
+            if (addFakeRating(user, movies.get(i), random,
+                    ratedMovieIdsByUser, pendingRatings)) {
+                ratingsCreated++;
+            }
+        }
+
+        // Relleno aleatorio hasta ~30 ratings por usuario, dejando siempre
+        // películas sin calificar para que el motor tenga algo que recomendar.
+        int targetRatingsPerUser = Math.min(30, Math.max(1, movies.size() - 10));
+        for (User user : demoUsers) {
+            if (ratingsCreated >= ratingBudget) break;
+
+            Set<Long> rated = ratedMovieIdsByUser.get(user.getId());
+            List<Movie> shuffled = new ArrayList<>(movies);
+            Collections.shuffle(shuffled, random);
+
+            for (Movie movie : shuffled) {
+                if (ratingsCreated >= ratingBudget || rated.size() >= targetRatingsPerUser) {
+                    break;
+                }
+                if (addFakeRating(user, movie, random,
+                        ratedMovieIdsByUser, pendingRatings)) {
+                    ratingsCreated++;
+                }
+            }
+        }
+
+        if (!pendingRatings.isEmpty()) {
+            ratingRepository.saveAll(pendingRatings);
+        }
+
+        // Historial: 8 películas reproducidas por cada perfil demo.
+        List<WatchHistory> histories = new ArrayList<>();
+        for (User user : demoUsers) {
+            Profile profile = profileService.ensureDefaultProfile(user);
+            Set<Long> alreadyWatched = watchHistoryRepository
+                    .findByProfileIdOrderByLastWatchedAtDesc(profile.getId(), PageRequest.of(0, 2000))
+                    .getContent().stream()
+                    .map(history -> history.getMovie().getId())
+                    .collect(Collectors.toSet());
+
+            List<Movie> shuffled = new ArrayList<>(movies);
+            Collections.shuffle(shuffled, random);
+            int targetHistory = Math.min(8, movies.size());
+            int createdForUser = 0;
+
+            for (Movie movie : shuffled) {
+                if (createdForUser >= targetHistory) break;
+                if (!alreadyWatched.add(movie.getId())) continue;
+
+                int totalSeconds = movie.getRuntime() != null && movie.getRuntime() > 0
+                        ? movie.getRuntime() * 60
+                        : 5400;
+                int watchedSeconds = (int) Math.round(
+                        totalSeconds * (0.25 + random.nextDouble() * 0.75));
+                boolean completed = random.nextDouble() < 0.65;
+
+                histories.add(WatchHistory.builder()
+                        .profile(profile)
+                        .movie(movie)
+                        .watchedSeconds(completed ? totalSeconds : Math.max(60, watchedSeconds))
+                        .completed(completed)
+                        .lastWatchedAt(LocalDateTime.now()
+                                .minusDays(random.nextInt(21))
+                                .minusMinutes(random.nextInt(1440)))
+                        .build());
+                createdForUser++;
+            }
+        }
+
+        if (!histories.isEmpty()) {
+            watchHistoryRepository.saveAll(histories);
+        }
+
+        stats.put("usersCreated", usersCreated);
+        stats.put("usersAvailable", demoUsers.size());
+        stats.put("ratingsCreated", ratingsCreated);
+        stats.put("watchHistoryCreated", histories.size());
+
+        log.info("Seed ficticio completado: {} usuarios nuevos, {} ratings, {} historiales, {} peliculas disponibles.",
+                usersCreated, ratingsCreated, histories.size(), movies.size());
+        return stats;
+    }
+
+    private boolean addFakeRating(User user, Movie movie, Random random,
+                                  Map<Long, Set<Long>> ratedMovieIdsByUser,
+                                  List<Rating> pendingRatings) {
+        Set<Long> rated = ratedMovieIdsByUser.get(user.getId());
+        if (rated == null || !rated.add(movie.getId())) {
+            return false;
+        }
+
+        BigDecimal value = BigDecimal.valueOf(3.0 + random.nextInt(5) * 0.5);
+        pendingRatings.add(Rating.builder()
+                .user(user)
+                .movie(movie)
+                .rating(value)
+                .build());
+        return true;
+    }
+
+    private record FakeUser(String email, String name, String phone, int age) {
     }
 
     @Transactional
