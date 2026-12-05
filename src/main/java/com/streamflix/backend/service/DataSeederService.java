@@ -120,6 +120,9 @@ public class DataSeederService {
             watchHistorySeeded = toInt(fakeStats.get("watchHistoryCreated"));
             result.put("moviesAvailable", fakeStats.get("moviesAvailable"));
             result.put("usersAvailable", fakeStats.get("usersAvailable"));
+            if (fakeStats.get("warning") != null) {
+                result.put("warning", fakeStats.get("warning"));
+            }
         }
 
         long elapsed = System.currentTimeMillis() - start;
@@ -321,8 +324,11 @@ public class DataSeederService {
      *
      * Es idempotente: si se vuelve a ejecutar, reutiliza usuarios/ratings y
      * solo completa lo que falte.
+     *
+     * No se ejecuta dentro de una única transacción: así un fallo al insertar
+     * watch_history (por la columna legacy user_id NOT NULL) no revierte los
+     * usuarios, perfiles ni ratings ya confirmados.
      */
-    @Transactional
     public Map<String, Object> seedFakeData(int maxRatings) {
         Map<String, Object> stats = new LinkedHashMap<>();
         List<Movie> movies = movieRepository.findAllWithValidVideoForAdmin();
@@ -373,50 +379,65 @@ public class DataSeederService {
             demoUsers.add(user);
         }
 
-        // Ratings ya existentes por usuario, para no violar la clave única.
-        Map<Long, Set<Long>> ratedMovieIdsByUser = new LinkedHashMap<>();
+        // Perfil por cuenta: los ratings y el historial se guardan por perfil.
+        Map<Long, Profile> profileByUser = new LinkedHashMap<>();
         for (User user : demoUsers) {
-            Set<Long> rated = ratingRepository
-                    .findByUserId(user.getId(), PageRequest.of(0, 5000))
+            profileByUser.put(user.getId(), profileService.ensureDefaultProfile(user));
+        }
+
+        // Ratings ya existentes, para no violar la clave única. Se unen los del
+        // perfil y los de la cuenta (datos legacy con profile_id NULL).
+        Map<Long, Set<Long>> ratedMovieIdsByProfile = new LinkedHashMap<>();
+        for (User user : demoUsers) {
+            Profile profile = profileByUser.get(user.getId());
+            Set<Long> rated = new HashSet<>();
+            ratingRepository.findByProfileId(profile.getId(), PageRequest.of(0, 5000))
                     .getContent().stream()
                     .map(r -> r.getMovie().getId())
-                    .collect(Collectors.toSet());
-            ratedMovieIdsByUser.put(user.getId(), rated);
+                    .forEach(rated::add);
+            ratingRepository.findByUserId(user.getId(), PageRequest.of(0, 5000))
+                    .getContent().stream()
+                    .map(r -> r.getMovie().getId())
+                    .forEach(rated::add);
+            ratedMovieIdsByProfile.put(profile.getId(), rated);
         }
 
         List<Rating> pendingRatings = new ArrayList<>();
         int ratingsCreated = 0;
 
-        // Núcleo común: todos los usuarios califican las mismas películas para
+        // Núcleo común: todos los perfiles califican las mismas películas para
         // que la similitud del coseno tenga intersección suficiente.
         int commonCore = Math.min(15, movies.size());
         for (int i = 0; i < commonCore && ratingsCreated < ratingBudget; i++) {
             for (User user : demoUsers) {
                 if (ratingsCreated >= ratingBudget) break;
-                if (addFakeRating(user, movies.get(i), random,
-                        ratedMovieIdsByUser, pendingRatings)) {
+                Profile profile = profileByUser.get(user.getId());
+                if (addFakeRating(profile, user, movies.get(i), random,
+                        ratedMovieIdsByProfile, pendingRatings)) {
                     ratingsCreated++;
                 }
             }
         }
 
         // Cobertura del resto del catálogo: cada película recibe al menos un
-        // rating (round-robin), sin que un usuario las califique todas.
+        // rating (round-robin), sin que un perfil las califique todas.
         for (int i = commonCore; i < movies.size() && ratingsCreated < ratingBudget; i++) {
             User user = demoUsers.get(i % demoUsers.size());
-            if (addFakeRating(user, movies.get(i), random,
-                    ratedMovieIdsByUser, pendingRatings)) {
+            Profile profile = profileByUser.get(user.getId());
+            if (addFakeRating(profile, user, movies.get(i), random,
+                    ratedMovieIdsByProfile, pendingRatings)) {
                 ratingsCreated++;
             }
         }
 
-        // Relleno aleatorio hasta ~30 ratings por usuario, dejando siempre
+        // Relleno aleatorio hasta ~30 ratings por perfil, dejando siempre
         // películas sin calificar para que el motor tenga algo que recomendar.
         int targetRatingsPerUser = Math.min(30, Math.max(1, movies.size() - 10));
         for (User user : demoUsers) {
             if (ratingsCreated >= ratingBudget) break;
 
-            Set<Long> rated = ratedMovieIdsByUser.get(user.getId());
+            Profile profile = profileByUser.get(user.getId());
+            Set<Long> rated = ratedMovieIdsByProfile.get(profile.getId());
             List<Movie> shuffled = new ArrayList<>(movies);
             Collections.shuffle(shuffled, random);
 
@@ -424,8 +445,8 @@ public class DataSeederService {
                 if (ratingsCreated >= ratingBudget || rated.size() >= targetRatingsPerUser) {
                     break;
                 }
-                if (addFakeRating(user, movie, random,
-                        ratedMovieIdsByUser, pendingRatings)) {
+                if (addFakeRating(profile, user, movie, random,
+                        ratedMovieIdsByProfile, pendingRatings)) {
                     ratingsCreated++;
                 }
             }
@@ -436,62 +457,76 @@ public class DataSeederService {
         }
 
         // Historial: 8 películas reproducidas por cada perfil demo.
-        List<WatchHistory> histories = new ArrayList<>();
-        for (User user : demoUsers) {
-            Profile profile = profileService.ensureDefaultProfile(user);
-            Set<Long> alreadyWatched = watchHistoryRepository
-                    .findByProfileIdOrderByLastWatchedAtDesc(profile.getId(), PageRequest.of(0, 2000))
-                    .getContent().stream()
-                    .map(history -> history.getMovie().getId())
-                    .collect(Collectors.toSet());
+        // Aislado en su propio try-catch: si la migración legacy mantiene
+        // watch_history.user_id como NOT NULL, el seed continúa sin rollback.
+        int watchHistoryCreated = 0;
+        String warning = null;
+        try {
+            List<WatchHistory> histories = new ArrayList<>();
+            for (User user : demoUsers) {
+                Profile profile = profileByUser.get(user.getId());
+                Set<Long> alreadyWatched = watchHistoryRepository
+                        .findByProfileIdOrderByLastWatchedAtDesc(profile.getId(), PageRequest.of(0, 2000))
+                        .getContent().stream()
+                        .map(history -> history.getMovie().getId())
+                        .collect(Collectors.toSet());
 
-            List<Movie> shuffled = new ArrayList<>(movies);
-            Collections.shuffle(shuffled, random);
-            int targetHistory = Math.min(8, movies.size());
-            int createdForUser = 0;
+                List<Movie> shuffled = new ArrayList<>(movies);
+                Collections.shuffle(shuffled, random);
+                int targetHistory = Math.min(8, movies.size());
+                int createdForUser = 0;
 
-            for (Movie movie : shuffled) {
-                if (createdForUser >= targetHistory) break;
-                if (!alreadyWatched.add(movie.getId())) continue;
+                for (Movie movie : shuffled) {
+                    if (createdForUser >= targetHistory) break;
+                    if (!alreadyWatched.add(movie.getId())) continue;
 
-                int totalSeconds = movie.getRuntime() != null && movie.getRuntime() > 0
-                        ? movie.getRuntime() * 60
-                        : 5400;
-                int watchedSeconds = (int) Math.round(
-                        totalSeconds * (0.25 + random.nextDouble() * 0.75));
-                boolean completed = random.nextDouble() < 0.65;
+                    int totalSeconds = movie.getRuntime() != null && movie.getRuntime() > 0
+                            ? movie.getRuntime() * 60
+                            : 5400;
+                    int watchedSeconds = (int) Math.round(
+                            totalSeconds * (0.25 + random.nextDouble() * 0.75));
+                    boolean completed = random.nextDouble() < 0.65;
 
-                histories.add(WatchHistory.builder()
-                        .profile(profile)
-                        .movie(movie)
-                        .watchedSeconds(completed ? totalSeconds : Math.max(60, watchedSeconds))
-                        .completed(completed)
-                        .lastWatchedAt(LocalDateTime.now()
-                                .minusDays(random.nextInt(21))
-                                .minusMinutes(random.nextInt(1440)))
-                        .build());
-                createdForUser++;
+                    histories.add(WatchHistory.builder()
+                            .profile(profile)
+                            .movie(movie)
+                            .watchedSeconds(completed ? totalSeconds : Math.max(60, watchedSeconds))
+                            .completed(completed)
+                            .lastWatchedAt(LocalDateTime.now()
+                                    .minusDays(random.nextInt(21))
+                                    .minusMinutes(random.nextInt(1440)))
+                            .build());
+                    createdForUser++;
+                }
             }
-        }
 
-        if (!histories.isEmpty()) {
-            watchHistoryRepository.saveAll(histories);
+            if (!histories.isEmpty()) {
+                watchHistoryRepository.saveAll(histories);
+                watchHistoryCreated = histories.size();
+            }
+        } catch (Exception e) {
+            log.warn("watch_history no insertado por restricción legacy: {}", e.getMessage());
+            warning = "watch_history no insertado por restricción legacy";
+            watchHistoryCreated = 0;
         }
 
         stats.put("usersCreated", usersCreated);
         stats.put("usersAvailable", demoUsers.size());
         stats.put("ratingsCreated", ratingsCreated);
-        stats.put("watchHistoryCreated", histories.size());
+        stats.put("watchHistoryCreated", watchHistoryCreated);
+        if (warning != null) {
+            stats.put("warning", warning);
+        }
 
         log.info("Seed ficticio completado: {} usuarios nuevos, {} ratings, {} historiales, {} peliculas disponibles.",
-                usersCreated, ratingsCreated, histories.size(), movies.size());
+                usersCreated, ratingsCreated, watchHistoryCreated, movies.size());
         return stats;
     }
 
-    private boolean addFakeRating(User user, Movie movie, Random random,
-                                  Map<Long, Set<Long>> ratedMovieIdsByUser,
+    private boolean addFakeRating(Profile profile, User user, Movie movie, Random random,
+                                  Map<Long, Set<Long>> ratedMovieIdsByProfile,
                                   List<Rating> pendingRatings) {
-        Set<Long> rated = ratedMovieIdsByUser.get(user.getId());
+        Set<Long> rated = ratedMovieIdsByProfile.get(profile.getId());
         if (rated == null || !rated.add(movie.getId())) {
             return false;
         }
@@ -499,6 +534,7 @@ public class DataSeederService {
         BigDecimal value = BigDecimal.valueOf(3.0 + random.nextInt(5) * 0.5);
         pendingRatings.add(Rating.builder()
                 .user(user)
+                .profile(profile)
                 .movie(movie)
                 .rating(value)
                 .build());

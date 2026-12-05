@@ -12,5 +12,6 @@ import java.util.Optional;
 public interface RatingRepository extends JpaRepository<Rating, Long> {
     Optional<Rating> findByUserIdAndMovieId(Long userId, Long movieId);
     Page<Rating> findByUserId(Long userId, Pageable pageable);
+    Page<Rating> findByProfileId(Long profileId, Pageable pageable);
     Page<Rating> findByMovieId(Long movieId, Pageable pageable);
 }

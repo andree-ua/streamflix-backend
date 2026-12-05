@@ -38,13 +38,13 @@ public class RecommendationService {
     private MovieRepository movieRepository;
 
     @Autowired
-    private UserRepository userRepository;
-
-    @Autowired
     private ProfileRepository profileRepository;
 
     @Autowired
     private RatingRepository ratingRepository;
+
+    @Autowired
+    private WatchHistoryRepository watchHistoryRepository;
 
     @Autowired
     private RecommendationLogService recommendationLogService;
@@ -69,25 +69,27 @@ public class RecommendationService {
     private void buildDecisionTree() {
         // Nodos Hoja (Estrategias)
         DecisionTreeNode leafTopTrending = new DecisionTreeNode("TopTendencias",
-                (user, watched, ratings, topGenres, service, limit) ->
+                (profile, user, watched, ratings, topGenres, service, limit) ->
                         service.getTopTrendingRecommendations(user, watched, limit,
                                 "Árbol de Decisión: Usuario con menos de 5 calificaciones -> Top Tendencias mejor valoradas.")
         );
 
         DecisionTreeNode leafUnder18Family = new DecisionTreeNode("RecomendacionMenores18",
-                (user, watched, ratings, topGenres, service, limit) ->
+                (profile, user, watched, ratings, topGenres, service, limit) ->
                         service.getContentBasedForMinor(user, watched, topGenres, limit,
                                 "Árbol de Decisión: Usuario menor de 18 años -> Recomendación por género favorito excluyendo contenido para adultos o terror.")
         );
 
         DecisionTreeNode leafAdultHybrid = new DecisionTreeNode("RecomendacionAdultoHibrida",
-                (user, watched, ratings, topGenres, service, limit) -> {
+                (profile, user, watched, ratings, topGenres, service, limit) -> {
                     // Intenta primero colaborativo, si no hay suficiente, complementa con contenido
-                    List<RecommendationDto> colab = service.getCollaborativeRecommendations(user.getId(), limit);
+                    List<RecommendationDto> colab = service.getCollaborativeRecommendations(
+                            profile.getId(), user.getId(), limit);
                     if (colab.size() >= limit) {
                         return colab;
                     }
-                    List<RecommendationDto> content = service.getContentBasedRecommendations(user.getId(), limit - colab.size());
+                    List<RecommendationDto> content = service.getContentBasedRecommendations(
+                            profile, limit - colab.size());
                     List<RecommendationDto> combined = new ArrayList<>(colab);
                     Set<Long> existingIds = colab.stream().map(r -> r.getMovie().getId()).collect(Collectors.toSet());
                     for (RecommendationDto cd : content) {
@@ -101,13 +103,13 @@ public class RecommendationService {
 
         // Nodos de Decisión
         DecisionTreeNode nodeAgeCheck = new DecisionTreeNode("CheckEdadMenor18",
-                (user, watched, ratings, topGenres) -> user.getAge() != null && user.getAge() < 18
+                (profile, user, watched, ratings, topGenres) -> user.getAge() != null && user.getAge() < 18
         );
         nodeAgeCheck.setLeft(leafUnder18Family);
         nodeAgeCheck.setRight(leafAdultHybrid);
 
         DecisionTreeNode nodeRatingCountCheck = new DecisionTreeNode("CheckCalificacionesMenorA5",
-                (user, watched, ratings, topGenres) -> ratings.size() < 5
+                (profile, user, watched, ratings, topGenres) -> ratings.size() < 5
         );
         nodeRatingCountCheck.setLeft(leafTopTrending);
         nodeRatingCountCheck.setRight(nodeAgeCheck);
@@ -119,9 +121,9 @@ public class RecommendationService {
      * Endpoint central para obtener recomendaciones según el algoritmo especificado.
      */
     /**
-     * El motor ahora se ejecuta POR PERFIL. El perfil pertenece a una cuenta;
-     * las calificaciones siguen siendo de la cuenta, pero los logs se guardan
-     * con profile_id.
+     * El motor se ejecuta POR PERFIL: calificaciones, historial, filtrado
+     * colaborativo y logs usan profile_id. Solo se cae a user_id para
+     * calificaciones legacy que aún no tienen perfil asignado.
      */
     @Transactional
     public List<RecommendationDto> getRecommendations(Long profileId, String algorithm, int limit) {
@@ -138,20 +140,20 @@ public class RecommendationService {
 
         switch (algo) {
             case "COLLABORATIVE":
-                recommendations = getCollaborativeRecommendations(userId, safeLimit);
+                recommendations = getCollaborativeRecommendations(profile.getId(), userId, safeLimit);
                 break;
             case "CONTENT":
-                recommendations = getContentBasedRecommendations(userId, safeLimit);
+                recommendations = getContentBasedRecommendations(profile, safeLimit);
                 break;
             case "DECISION_TREE":
             default:
-                recommendations = evaluateDecisionTree(user, safeLimit);
+                recommendations = evaluateDecisionTree(profile, safeLimit);
                 algo = "DECISION_TREE";
                 break;
         }
 
         // Garantiza que el motor nunca devuelva una selección vacía mientras exista catálogo
-        recommendations = ensureMinimum(user, recommendations, safeLimit, algo);
+        recommendations = ensureMinimum(profile, recommendations, safeLimit, algo);
 
         // Guardar logs con el perfil activo, en transacción independiente:
         // un fallo de auditoría no debe tumbar la respuesta al usuario.
@@ -168,7 +170,7 @@ public class RecommendationService {
      * Completa la selección con las películas mejor valoradas que el usuario aún no ha visto.
      * Evita que perfiles con mucho historial (o pools pequeños) reciban respuestas vacías.
      */
-    private List<RecommendationDto> ensureMinimum(User user, List<RecommendationDto> current, int limit, String algorithm) {
+    private List<RecommendationDto> ensureMinimum(Profile profile, List<RecommendationDto> current, int limit, String algorithm) {
         LinkedHashMap<Long, RecommendationDto> unique = new LinkedHashMap<>();
 
         if (current != null) {
@@ -185,11 +187,8 @@ public class RecommendationService {
             return unique.values().stream().limit(limit).collect(Collectors.toList());
         }
 
-        Set<Long> watchedIds = ratingRepository.findByUserId(user.getId(), PageRequest.of(0, 5000))
-                .getContent().stream()
-                .map(r -> r.getMovie().getId())
-                .collect(Collectors.toSet());
-
+        Set<Long> watchedIds = loadWatchedMovieIds(profile);
+        User user = profile.getUser();
         boolean minor = user.getAge() != null && user.getAge() < 18;
         Set<String> restrictedGenres = Set.of("Horror", "Thriller", "Crime", "Mystery");
 
@@ -225,12 +224,19 @@ public class RecommendationService {
     /**
      * 1. FILTRADO COLABORATIVO (Basado en Usuarios con Similitud del Coseno)
      */
-    public List<RecommendationDto> getCollaborativeRecommendations(Long targetUserId, int limit) {
-        // 1. Obtener todas las calificaciones del usuario objetivo
+    public List<RecommendationDto> getCollaborativeRecommendations(Long targetProfileId, Long targetUserId, int limit) {
+        // 1. Obtener las calificaciones del perfil objetivo. Si todavía no tiene
+        // calificaciones propias (datos legacy), se usan las de la cuenta.
         Map<Long, Double> targetRatings = new HashMap<>();
-        jdbcTemplate.query("SELECT movie_id, rating FROM ratings WHERE user_id = ?", rs -> {
+        jdbcTemplate.query("SELECT movie_id, rating FROM ratings WHERE profile_id = ?", rs -> {
             targetRatings.put(rs.getLong("movie_id"), rs.getDouble("rating"));
-        }, targetUserId);
+        }, targetProfileId);
+
+        if (targetRatings.isEmpty()) {
+            jdbcTemplate.query("SELECT movie_id, rating FROM ratings WHERE user_id = ?", rs -> {
+                targetRatings.put(rs.getLong("movie_id"), rs.getDouble("rating"));
+            }, targetUserId);
+        }
 
         if (targetRatings.isEmpty()) {
             return List.of();
@@ -349,10 +355,10 @@ public class RecommendationService {
     /**
      * 2. FILTRADO BASADO EN CONTENIDO (Géneros + Vote Average)
      */
-    public List<RecommendationDto> getContentBasedRecommendations(Long userId, int limit) {
-        // Obtener películas que le gustaron al usuario (rating >= 3.5)
-        List<Rating> userRatings = ratingRepository.findByUserId(userId, PageRequest.of(0, 100)).getContent();
-        Set<Long> watchedMovieIds = userRatings.stream().map(r -> r.getMovie().getId()).collect(Collectors.toSet());
+    public List<RecommendationDto> getContentBasedRecommendations(Profile profile, int limit) {
+        // Obtener las calificaciones del perfil (con fallback a la cuenta para datos legacy)
+        List<Rating> userRatings = loadProfileRatings(profile);
+        Set<Long> watchedMovieIds = loadWatchedMovieIds(profile);
 
         // Contar frecuencia de géneros favoritos de las películas bien calificadas
         Map<Genre, Integer> genreCounts = new HashMap<>();
@@ -377,7 +383,7 @@ public class RecommendationService {
 
         if (genreCounts.isEmpty()) {
             // Sin géneros aún -> Top películas
-            return getTopTrendingRecommendations(userRepository.findById(userId).orElse(null), List.of(), limit,
+            return getTopTrendingRecommendations(profile.getUser(), List.of(), limit,
                     "Filtrado por Contenido: No hay suficientes preferencias registradas; se recomiendan las mejores valoradas.");
         }
 
@@ -416,8 +422,8 @@ public class RecommendationService {
     /**
      * 3. ÁRBOL DE DECISIÓN RECURSIVO (Evaluación)
      */
-    public List<RecommendationDto> evaluateDecisionTree(User user, int limit) {
-        List<Rating> ratingsList = ratingRepository.findByUserId(user.getId(), PageRequest.of(0, 100)).getContent();
+    public List<RecommendationDto> evaluateDecisionTree(Profile profile, int limit) {
+        List<Rating> ratingsList = loadProfileRatings(profile);
         Map<Long, BigDecimal> userRatings = ratingsList.stream().collect(Collectors.toMap(r -> r.getMovie().getId(), Rating::getRating, (a, b) -> a));
         List<Movie> watchedMovies = ratingsList.stream().map(Rating::getMovie).collect(Collectors.toList());
 
@@ -435,7 +441,50 @@ public class RecommendationService {
                 .map(Map.Entry::getKey)
                 .collect(Collectors.toList());
 
-        return rootDecisionTree.evaluate(user, watchedMovies, userRatings, topGenres, this, limit);
+        return rootDecisionTree.evaluate(profile, profile.getUser(), watchedMovies, userRatings, topGenres, this, limit);
+    }
+
+    /**
+     * Calificaciones del perfil activo. Si el perfil aún no tiene calificaciones
+     * propias se usan las de la cuenta para no dejar sin datos a los registros
+     * creados antes de la migración a perfiles.
+     */
+    private List<Rating> loadProfileRatings(Profile profile) {
+        List<Rating> ratings = ratingRepository
+                .findByProfileId(profile.getId(), PageRequest.of(0, 100))
+                .getContent();
+        if (ratings.isEmpty()) {
+            ratings = ratingRepository
+                    .findByUserId(profile.getUser().getId(), PageRequest.of(0, 100))
+                    .getContent();
+        }
+        return ratings;
+    }
+
+    /**
+     * Películas ya vistas por el perfil: tanto sus calificaciones como su
+     * historial de reproducción (watch_history.profile_id).
+     */
+    private Set<Long> loadWatchedMovieIds(Profile profile) {
+        Set<Long> watchedIds = new HashSet<>();
+        for (Rating rating : loadProfileRatings(profile)) {
+            if (rating.getMovie() != null && rating.getMovie().getId() != null) {
+                watchedIds.add(rating.getMovie().getId());
+            }
+        }
+        try {
+            watchHistoryRepository
+                    .findByProfileIdOrderByLastWatchedAtDesc(profile.getId(), PageRequest.of(0, 2000))
+                    .getContent()
+                    .forEach(history -> {
+                        if (history.getMovie() != null && history.getMovie().getId() != null) {
+                            watchedIds.add(history.getMovie().getId());
+                        }
+                    });
+        } catch (Exception e) {
+            log.debug("No se pudo cargar watch_history del perfil {}: {}", profile.getId(), e.getMessage());
+        }
+        return watchedIds;
     }
 
     // Auxiliares para el Árbol de Decisión

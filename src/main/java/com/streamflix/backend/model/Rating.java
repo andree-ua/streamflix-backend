@@ -26,6 +26,17 @@ public class Rating {
     @JoinColumn(name = "user_id", nullable = false)
     private User user;
 
+    /**
+     * Perfil al que pertenece la calificación.
+     *
+     * Es nullable para no romper calificaciones históricas creadas antes de
+     * existir los perfiles. El motor usa profile_id cuando está disponible y
+     * cae a user_id solo como compatibilidad con esos datos legacy.
+     */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "profile_id")
+    private Profile profile;
+
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "movie_id", nullable = false)
     private Movie movie;

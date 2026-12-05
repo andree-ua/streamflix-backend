@@ -4,6 +4,7 @@ import com.streamflix.backend.dto.MovieDto;
 import com.streamflix.backend.dto.RecommendationDto;
 import com.streamflix.backend.model.Genre;
 import com.streamflix.backend.model.Movie;
+import com.streamflix.backend.model.Profile;
 import com.streamflix.backend.model.User;
 
 import java.math.BigDecimal;
@@ -15,11 +16,12 @@ import java.util.function.Predicate;
 public class DecisionTreeNode {
 
     public interface DecisionCondition {
-        boolean test(User user, List<Movie> watchedMovies, Map<Long, BigDecimal> userRatings, List<Genre> topGenres);
+        boolean test(Profile profile, User user, List<Movie> watchedMovies, Map<Long, BigDecimal> userRatings, List<Genre> topGenres);
     }
 
     public interface RecommendationStrategy {
         List<RecommendationDto> execute(
+                Profile profile,
                 User user,
                 List<Movie> watchedMovies,
                 Map<Long, BigDecimal> userRatings,
@@ -51,6 +53,7 @@ public class DecisionTreeNode {
     }
 
     public List<RecommendationDto> evaluate(
+            Profile profile,
             User user,
             List<Movie> watchedMovies,
             Map<Long, BigDecimal> userRatings,
@@ -59,13 +62,13 @@ public class DecisionTreeNode {
             int limit) {
 
         if (isLeaf()) {
-            return leafStrategy.execute(user, watchedMovies, userRatings, topGenres, service, limit);
+            return leafStrategy.execute(profile, user, watchedMovies, userRatings, topGenres, service, limit);
         }
 
-        if (condition != null && condition.test(user, watchedMovies, userRatings, topGenres)) {
-            return left != null ? left.evaluate(user, watchedMovies, userRatings, topGenres, service, limit) : List.of();
+        if (condition != null && condition.test(profile, user, watchedMovies, userRatings, topGenres)) {
+            return left != null ? left.evaluate(profile, user, watchedMovies, userRatings, topGenres, service, limit) : List.of();
         } else {
-            return right != null ? right.evaluate(user, watchedMovies, userRatings, topGenres, service, limit) : List.of();
+            return right != null ? right.evaluate(profile, user, watchedMovies, userRatings, topGenres, service, limit) : List.of();
         }
     }
 
