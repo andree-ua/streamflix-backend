@@ -34,8 +34,8 @@ import java.util.stream.Collectors;
  * Publico:  POST /api/auth/register, POST /api/auth/login, POST /api/auth/logout,
  *           GET  /api/auth/health, GET /api/movies/**
  * Privado:  el resto de /api/** (CLIENTE o ADMIN). /api/admin/** exige ADMIN.
- *           Las escrituras sobre /api/movies/** (ej. PUT /{id}/video) siguen
- *           requiriendo autenticacion.
+ *           La modificacion de la fuente de video (PUT /api/movies/{id}/video)
+ *           queda restringida a ADMIN.
  *
  * No se usa WebSecurityConfigurerAdapter (deprecado desde Spring Security 5.7).
  */
@@ -81,8 +81,10 @@ public class SecurityConfig {
                     "/api/auth/setup-password").permitAll()
                 // Catalogo publico (solo lectura).
                 .requestMatchers(HttpMethod.GET, "/api/movies/**").permitAll()
-                // Escrituras de peliculas protegidas: PUT /api/movies/{id}/video
-                // no debe quedar publico al abrir el catalogo.
+                // Seguridad critica: solo un ADMIN puede cambiar la URL del
+                // video. Un CLIENTE autenticado no debe poder alterar el catalogo.
+                .requestMatchers(HttpMethod.PUT, "/api/movies/*/video").hasRole("ADMIN")
+                // Resto de escrituras de peliculas: requieren autenticacion.
                 .requestMatchers("/api/movies/**").hasAnyRole("CLIENTE", "ADMIN")
                 // Catálogo de planes editable: la landing y el registro lo leen.
                 .requestMatchers(HttpMethod.GET, "/api/plans/**").permitAll()
