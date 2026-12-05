@@ -16,6 +16,7 @@ import org.apache.commons.csv.CSVRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -56,6 +57,15 @@ public class DataSeederService {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    /**
+     * Referencia al propio bean a través del proxy de Spring. Necesaria para
+     * que las llamadas internas (seedAll -> seedRatings) respeten @Transactional;
+     * una llamada directa this.seedRatings(...) se salta el interceptor.
+     */
+    @Autowired
+    @Lazy
+    private DataSeederService self;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     public Map<String, Object> seedAll(int maxMovies, int maxRatings) {
@@ -75,7 +85,9 @@ public class DataSeederService {
 
         int ratingsSeeded = 0;
         if (ratingsFile.exists()) {
-            ratingsSeeded = seedRatings(ratingsFile, linksFile, maxRatings);
+            // Via proxy: el @Transactional de seedRatings debe aplicarse aunque
+            // la invocación venga de otro método de esta misma clase.
+            ratingsSeeded = self.seedRatings(ratingsFile, linksFile, maxRatings);
         } else {
             log.warn("Archivo no encontrado: {}", ratingsFile.getAbsolutePath());
         }
@@ -261,6 +273,7 @@ public class DataSeederService {
         return count;
     }
 
+    @Transactional
     public int seedRatings(File ratingsFile, File linksFile, int limit) {
         log.info("Iniciando seed de ratings optimizado con JdbcTemplate desde {}", ratingsFile.getAbsolutePath());
         int count = 0;
