@@ -61,8 +61,10 @@ public class RecommendationService {
 
     /**
      * Construcción recursiva del Árbol de Decisión basado en las reglas del curso:
-     * Nivel 1: ¿Usuario tiene menos de 5 calificaciones? -> Si es TRUE: Top Tendencias (Leaf).
-     * Nivel 2: Si tiene >= 5 calificaciones -> ¿Usuario es menor de 18 años?
+     * Nivel 1: ¿El perfil no tiene ninguna calificación? -> Top Tendencias (Leaf).
+     * Nivel 2: ¿Tiene entre 1 y 4 calificaciones? -> Filtrado por Contenido (Leaf),
+     *          para que los primeros "Me gusta" ya personalicen las recomendaciones.
+     * Nivel 3: Si tiene >= 5 calificaciones -> ¿Usuario es menor de 18 años?
      *          -> Si es menor de 18: Filtrar género favorito excluyendo Horror/Thriller/Adultos (Leaf).
      *          -> Si es >= 18: Recomendar por Género Favorito + Filtrado Colaborativo (Leaf).
      */
@@ -71,7 +73,12 @@ public class RecommendationService {
         DecisionTreeNode leafTopTrending = new DecisionTreeNode("TopTendencias",
                 (profile, user, watched, ratings, topGenres, service, limit) ->
                         service.getTopTrendingRecommendations(user, watched, limit,
-                                "Árbol de Decisión: Usuario con menos de 5 calificaciones -> Top Tendencias mejor valoradas.")
+                                "Árbol de Decisión: Perfil sin calificaciones -> Top Tendencias mejor valoradas.")
+        );
+
+        DecisionTreeNode leafFirstRatings = new DecisionTreeNode("RecomendacionPrimerasCalificaciones",
+                (profile, user, watched, ratings, topGenres, service, limit) ->
+                        service.getContentBasedRecommendations(profile, limit)
         );
 
         DecisionTreeNode leafUnder18Family = new DecisionTreeNode("RecomendacionMenores18",
@@ -108,10 +115,16 @@ public class RecommendationService {
         nodeAgeCheck.setLeft(leafUnder18Family);
         nodeAgeCheck.setRight(leafAdultHybrid);
 
+        DecisionTreeNode nodeWithoutRatings = new DecisionTreeNode("CheckSinCalificaciones",
+                (profile, user, watched, ratings, topGenres) -> ratings.isEmpty()
+        );
+        nodeWithoutRatings.setLeft(leafTopTrending);
+        nodeWithoutRatings.setRight(leafFirstRatings);
+
         DecisionTreeNode nodeRatingCountCheck = new DecisionTreeNode("CheckCalificacionesMenorA5",
                 (profile, user, watched, ratings, topGenres) -> ratings.size() < 5
         );
-        nodeRatingCountCheck.setLeft(leafTopTrending);
+        nodeRatingCountCheck.setLeft(nodeWithoutRatings);
         nodeRatingCountCheck.setRight(nodeAgeCheck);
 
         this.rootDecisionTree = nodeRatingCountCheck;
@@ -131,6 +144,14 @@ public class RecommendationService {
                 .orElseThrow(() -> new RuntimeException("Perfil no encontrado con ID: " + profileId));
         User user = profile.getUser();
         Long userId = user.getId();
+
+        long profileRatingCount = ratingRepository.countByProfileId(profile.getId());
+        log.info("Generando recomendaciones para el perfil ID: {}, el cual tiene {} ratings guardados",
+                profile.getId(), profileRatingCount);
+        if (profileRatingCount == 0) {
+            log.info("El perfil ID: {} no tiene ratings propios; se buscará compatibilidad legacy por cuenta.",
+                    profile.getId());
+        }
 
         // Limita el trabajo en memoria sin importar lo que envie el cliente.
         int safeLimit = Math.max(1, Math.min(limit, MAX_RECOMMENDATIONS));

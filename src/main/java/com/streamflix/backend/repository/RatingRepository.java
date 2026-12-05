@@ -14,5 +14,6 @@ public interface RatingRepository extends JpaRepository<Rating, Long> {
     Optional<Rating> findByProfileIdAndMovieId(Long profileId, Long movieId);
     Page<Rating> findByUserId(Long userId, Pageable pageable);
     Page<Rating> findByProfileId(Long profileId, Pageable pageable);
+    long countByProfileId(Long profileId);
     Page<Rating> findByMovieId(Long movieId, Pageable pageable);
 }
