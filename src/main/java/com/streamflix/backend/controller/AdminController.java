@@ -12,6 +12,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -44,6 +45,16 @@ public class AdminController {
     @GetMapping("/users")
     public ResponseEntity<List<AdminUserResponse>> getAllUsers() {
         return ResponseEntity.ok(authService.getAllUsers());
+    }
+
+    /**
+     * Voucher puntual de una cuenta. Se pide solo cuando el Admin pulsa
+     * "Ver voucher", para no cargar todas las imágenes Base64 en el listado.
+     */
+    @GetMapping("/users/{id}/voucher")
+    public ResponseEntity<Map<String, String>> getUserVoucher(@PathVariable Long id) {
+        return ResponseEntity.ok(
+                Collections.singletonMap("voucherUrl", authService.getUserVoucherUrl(id)));
     }
 
     /**

@@ -153,6 +153,15 @@ public class AuthService {
             .toList();
     }
 
+    /**
+     * Devuelve únicamente el voucher de una cuenta. El listado general no lo
+     * incluye para no serializar imágenes Base64 gigantes.
+     */
+    @Transactional(readOnly = true)
+    public String getUserVoucherUrl(Long userId) {
+        return findById(userId).getVoucherUrl();
+    }
+
     @Transactional
     public AdminUserResponse banUser(Long userId) {
         User user = findById(userId);
